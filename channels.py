@@ -36,7 +36,8 @@ import urllib.parse
 __all__ = [
     "LAB", "FEED", "CLUB",
     "REDISTRIBUTE_ON", "POST_CLUB", "NUDGE_ON", "NUDGE_EVERY", "NUDGE_JITTER",
-    "NUDGE_TTL", "NUDGE_FIRST", "next_interval",
+    "NUDGE_TTL", "NUDGE_FIRST", "NUDGE_MIN_GAP", "next_interval", "next_wait",
+    "stable_rand",
     "JOIN_NUDGE_ON", "JOIN_NUDGE_COOLDOWN", "JOIN_TTL", "is_join_transition", "MAX_CHARS",
     "norm_handle", "chat_url", "is_lab", "is_feed", "is_club",
     "extract_links", "pick_primary_link", "auto_button_label", "lab_post_url",
@@ -78,6 +79,12 @@ NUDGE_TTL = max(60.0, float(_env("CHANNEL_NUDGE_TTL", "600") or "600"))
 # How long after a start the FIRST nudge goes out. It used to be three minutes, which meant
 # a deploy looked broken for three minutes and the owner had no way to tell.
 NUDGE_FIRST = max(5.0, float(_env("CHANNEL_NUDGE_FIRST", "20") or "20"))
+# A hard floor between ANY two nudges in the same channel, kept on disk. Without it the
+# nudge was triggered by process start, so every restart (a redeploy, or a free-plan
+# spin-down waking up) posted another one - which is why it kept appearing with nobody
+# joining. Six hours never blocks the 48-56h schedule, but it makes a restart storm
+# structurally unable to repost.
+NUDGE_MIN_GAP = max(600.0, float(_env("CHANNEL_NUDGE_MIN_GAP", "21600") or "21600"))
 
 # A person joining the channel gets the same nudge, immediately, then it deletes itself.
 # This IS available for channels: `new_chat_members` never fires there, but the
@@ -262,9 +269,14 @@ def download_button(message_id, label: str = "📥 Download"):
 
 # --------------------------------------------------------------------------- nudge
 def nudge_text() -> str:
-    """The one small post Lab gets. Two lines, no pitch, nothing to scroll."""
-    return ("Club me roz charcha aur naye updates.\n"
-            "Feed me sirf naye apps aur releases - bina shor ke.")
+    """The one small post Lab gets. It says what each place is for and stops.
+
+    No "join karo", no pitch, no exclamation marks: a person who wanted to be sold to
+    would be reading a landing page, not a release channel. This is the version a person
+    who ships software would actually write.
+    """
+    return ("Har build aur release sabse pehle yahin aata hai.\n"
+            "Sawaal aur feedback Club me, sirf release updates Feed me.")
 
 
 _MEMBER_STATES = ("member", "administrator", "creator", "restricted")
@@ -282,6 +294,31 @@ def is_join_transition(old_status, new_status) -> bool:
     return old in ("left", "kicked") and new in _MEMBER_STATES
 
 
+def stable_rand(seed) -> float:
+    """A repeatable 0..1 number from a seed, so one schedule cycle keeps one gap.
+
+    Using random.random() every wake-up would let the gap drift each time the loop
+    re-checked; seeding it from the last post time keeps a cycle's jitter fixed.
+    """
+    try:
+        n = int(float(seed))
+    except (TypeError, ValueError):
+        n = 0
+    return (abs(n) % 997) / 997.0
+
+
+def next_wait(last, now, rand: float, first) -> float:
+    """Seconds until the next SCHEDULED nudge. Pure.
+
+    Derived from the last post time, not from process start: a restart in between must not
+    reset the schedule, which is exactly how a nudge ended up being posted again minutes
+    after every wake-up.
+    """
+    if not last:
+        return max(0.0, float(first))
+    return max(0.0, (float(last) + next_interval(rand)) - float(now))
+
+
 def next_interval(rand: float) -> float:
     """Seconds until the next nudge: NUDGE_EVERY +/- NUDGE_JITTER. Pure, so it can be tested.
 
@@ -292,12 +329,12 @@ def next_interval(rand: float) -> float:
 
 
 def nudge_buttons() -> list:
-    """[(label, url)] - Club and Feed side by side, one row."""
+    """[(label, url)] - Club and Feed, two short labels for one row of two half buttons."""
     out = []
     if chat_url(CLUB):
-        out.append(("Club join karo", chat_url(CLUB)))
+        out.append(("Club", chat_url(CLUB)))
     if chat_url(FEED):
-        out.append(("Feed dekho", chat_url(FEED)))
+        out.append(("Feed", chat_url(FEED)))
     return out
 
 

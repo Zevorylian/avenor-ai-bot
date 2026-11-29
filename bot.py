@@ -13144,10 +13144,31 @@ _CH_SEEN_MAX = 200
 _CHANNEL_HEALTH: list = []     # filled at boot: can the bot actually post where it is told to
 _CH_LAST_ERR: str = ""         # the last channel send error, shown by /nudge
 _CH_TOLD: dict = {}            # chat -> epoch, so a broken channel is reported once an hour
-_CH_JOIN_AT: dict = {}         # channel id -> epoch of the last join nudge (cooldown)
+_CH_NUDGE_LAST: dict = {}      # fallback when there is no memory store
+_CH_NUDGE_KEY = "nudge_last_at"
 _BG_TASKS: set = set()         # strong references, see _spawn()
 CH_DELETE_SWEEP = max(5.0, float(os.environ.get("CHANNEL_DELETE_SWEEP", "20") or "20"))
 CH_DELETE_TRIES = max(1, int(os.environ.get("CHANNEL_DELETE_TRIES", "5") or "5"))
+
+
+def _nudge_last_at(target: str) -> float:
+    """When this channel last got a nudge. Read from the store, so a restart remembers."""
+    if MEM is not None and hasattr(MEM, "get_chat"):
+        try:
+            return float((MEM.get_chat(target) or {}).get(_CH_NUDGE_KEY, 0) or 0)
+        except Exception:  # noqa: BLE001
+            pass
+    return float(_CH_NUDGE_LAST.get(target, 0) or 0)
+
+
+def _nudge_mark(target: str) -> None:
+    now = time.time()
+    _CH_NUDGE_LAST[target] = now
+    if MEM is not None and hasattr(MEM, "set_chat_flag"):
+        try:
+            MEM.set_chat_flag(target, _CH_NUDGE_KEY, now)
+        except Exception as e:  # noqa: BLE001
+            log.warning("could not persist the nudge time: %s", str(e)[:120])
 
 
 def _spawn(coro):
@@ -13196,10 +13217,23 @@ async def _channels_ai(sys_instr: str, prompt: str) -> str:
     return ""
 
 
+def _channel_markup(buttons, per_row: int = 3):
+    """Buttons side by side in ONE row - that is what "two half buttons" means.
+
+    The old line built a list of single-button rows, so Telegram drew each button full
+    width on its own line and the links looked like two stacked bars instead of a pair.
+    """
+    items = [(label, url) for label, url in (buttons or []) if url]
+    if not items:
+        return None
+    rows = [[InlineKeyboardButton(label, url=url) for label, url in items[i:i + per_row]]
+            for i in range(0, len(items), per_row)]
+    return InlineKeyboardMarkup(rows)
+
+
 async def _channels_send(bot, target: str, text: str, buttons=None, photo_id: str = ""):
     """One channel/group post with url buttons. Returns the Message, or None on failure."""
-    rows = [[InlineKeyboardButton(label, url=url)] for label, url in (buttons or []) if url]
-    markup = InlineKeyboardMarkup(rows) if rows else None
+    markup = _channel_markup(buttons)
     body = (text or "").strip()
     if not body:
         return None
@@ -13256,15 +13290,9 @@ async def _channel_join_nudge(bot, chat) -> None:
         log.info("channel join in %s (%s) - not Lab, so no nudge",
                  getattr(chat, "title", ""), getattr(chat, "id", ""))
         return
-    now = time.time()
-    last = _CH_JOIN_AT.get(getattr(chat, "id", 0), 0.0)
-    left = CH.JOIN_NUDGE_COOLDOWN - (now - last)
-    if last and left > 0:
-        log.info("channel join nudge skipped - %.0fs of cooldown left", left)
-        return
-    _CH_JOIN_AT[getattr(chat, "id", 0)] = now
-    log.info("channel join in Lab -> posting the nudge (deleting in %.0fs)", CH.JOIN_TTL)
-    await _channel_nudge_once(bot, quiet=True, ttl=CH.JOIN_TTL)
+    log.info("channel join in Lab -> nudge (deleting in %.0fs)", CH.JOIN_TTL)
+    await _channel_nudge_once(bot, quiet=True, ttl=CH.JOIN_TTL,
+                              min_gap=CH.JOIN_NUDGE_COOLDOWN)
 
 
 async def _channel_delete_once(bot) -> int:
@@ -13460,6 +13488,11 @@ async def on_channel_post(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
     via = getattr(post, "via_bot", None)
     if via is not None and getattr(via, "id", None) == getattr(c.bot, "id", None):
         return                     # our own nudge - never re-post it, or it loops forever
+    if (post.text or "").strip() == CH.nudge_text().strip():
+        # Second guard, for the case where Telegram omits via_bot: our own nudge text must
+        # never be treated as a source post and pushed to Feed.
+        log.info("channel post in Lab is our own nudge text - ignoring")
+        return
     if post.message_id in _CH_SEEN:
         return
     _CH_SEEN[post.message_id] = time.time()
@@ -13470,13 +13503,21 @@ async def on_channel_post(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
     _spawn(_channels_redistribute(c.bot, post))
 
 
-async def _channel_nudge_once(bot, quiet: bool = False, ttl: float = None):
+async def _channel_nudge_once(bot, quiet: bool = False, ttl: float = None,
+                              min_gap: float = None):
     """The one small nudge Lab gets, removed again after CHANNEL_NUDGE_TTL seconds.
 
-    Returns the posted Message, or None. A failure used to be invisible; now it is logged,
-    kept for /nudge, and DMed to the owner once an hour.
+    `min_gap` is a floor measured from the LAST post, and the time is kept on disk. That is
+    what stops a restart (a redeploy, or a free-plan spin-down waking up) from posting again
+    a few minutes later with nobody having joined. Pass 0 for a deliberate manual post.
     """
     target = _channels_target(CH.LAB)
+    floor = CH.NUDGE_MIN_GAP if min_gap is None else float(min_gap)
+    last = _nudge_last_at(target)
+    if floor > 0 and last and (time.time() - last) < floor:
+        log.info("channel nudge skipped - last one was %.0f min ago (floor %.0f min)",
+                 (time.time() - last) / 60.0, floor / 60.0)
+        return None
     msg = await _channels_send(bot, target, CH.nudge_text(), CH.nudge_buttons())
     if msg is None:
         if not quiet:
@@ -13485,6 +13526,7 @@ async def _channel_nudge_once(bot, quiet: bool = False, ttl: float = None):
                                  "ya 'Post messages' right nahi hai. /diag aur /nudge dekho."
                             % (target, _CH_LAST_ERR or "unknown"), key="lab-nudge")
         return None
+    _nudge_mark(target)
     ttl = CH.NUDGE_TTL if ttl is None else ttl
     log.info("channel nudge posted in Lab (msg %s); deleting in %.0fs",
              getattr(msg, "message_id", "?"), ttl)
@@ -13502,15 +13544,22 @@ async def _channel_nudge_loop(bot) -> None:
     if not CH.NUDGE_ON:
         log.info("channel nudge: off (CHANNEL_NUDGE_ON=false)")
         return
-    await asyncio.sleep(CH.NUDGE_FIRST)    # 20s, not three minutes: a deploy must not look dead
+    target = _channels_target(CH.LAB)
     while True:
         try:
-            await _channel_nudge_once(bot)
+            last = _nudge_last_at(target)
+            # Derived from the LAST POST, not from this process's start, and the jitter is
+            # seeded from that time so repeated wake-ups cannot drift it.
+            wait = CH.next_wait(last, time.time(), CH.stable_rand(last), CH.NUDGE_FIRST)
+            if wait > 0:
+                # Wake at least every 15 minutes: a restart must re-read the store, not
+                # sleep through a whole cycle.
+                await asyncio.sleep(min(wait, 900))
+                continue
+            await _channel_nudge_once(bot, min_gap=CH.NUDGE_MIN_GAP)
         except Exception as e:  # noqa: BLE001
             log.warning("channel nudge failed: %s", str(e)[:150])
-        gap = CH.next_interval(random.random())
-        log.info("channel nudge: next one in %.1f hours", gap / 3600.0)
-        await asyncio.sleep(gap)
+            await asyncio.sleep(300)
 
 
 async def cmd_nudge(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
@@ -13520,7 +13569,7 @@ async def cmd_nudge(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
         return
     target = _channels_target(CH.LAB)
     await _send_plain(c.bot, u.effective_chat.id, "Lab (%s) me nudge post kar raha hoon…" % target)
-    msg = await _channel_nudge_once(c.bot, quiet=True)
+    msg = await _channel_nudge_once(c.bot, quiet=True, min_gap=0)
     if msg is None:
         await _send_plain(c.bot, u.effective_chat.id,
                           "Post FAIL ho gaya.\n\nChat: %s\nError: %s\n\n"
