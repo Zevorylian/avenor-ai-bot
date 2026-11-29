@@ -37,7 +37,7 @@ __all__ = [
     "LAB", "FEED", "CLUB",
     "REDISTRIBUTE_ON", "POST_CLUB", "NUDGE_ON", "NUDGE_EVERY", "NUDGE_JITTER",
     "NUDGE_TTL", "NUDGE_FIRST", "next_interval",
-    "JOIN_NUDGE_ON", "JOIN_NUDGE_COOLDOWN", "is_join_transition", "MAX_CHARS",
+    "JOIN_NUDGE_ON", "JOIN_NUDGE_COOLDOWN", "JOIN_TTL", "is_join_transition", "MAX_CHARS",
     "norm_handle", "chat_url", "is_lab", "is_feed", "is_club",
     "extract_links", "pick_primary_link", "auto_button_label", "lab_post_url",
     "file_facts", "file_line", "download_button",
@@ -86,6 +86,10 @@ NUDGE_FIRST = max(5.0, float(_env("CHANNEL_NUDGE_FIRST", "20") or "20"))
 # channel into a bot feed.
 JOIN_NUDGE_ON = _flag("CHANNEL_JOIN_NUDGE", True)
 JOIN_NUDGE_COOLDOWN = max(0.0, float(_env("CHANNEL_JOIN_COOLDOWN", "600") or "600"))
+# The owner asked for 5 minutes on the join message, and 10 on the scheduled one. They are
+# separate on purpose: a join message is seen by one person's arrival, the scheduled one is
+# the channel's own housekeeping.
+JOIN_TTL = max(60.0, float(_env("CHANNEL_JOIN_TTL", "300") or "300"))
 
 MAX_CHARS = max(200, min(3000, int(_env("CHANNEL_MAX_CHARS", "900") or "900")))
 

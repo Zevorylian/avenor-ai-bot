@@ -53,8 +53,13 @@ _LOCK = threading.RLock()
 # The store carries an explicit schema version so a future shape change is a migration
 # step rather than a code change. v0 = every file written before this field existed.
 SCHEMA_VERSION = 1
-_DATA = {"users": {}, "chats": {}, "reminders": {}, "signals": {}, "seq": 0,
+_DATA = {"users": {}, "chats": {}, "reminders": {}, "signals": {}, "deletes": {}, "seq": 0,
          "version": SCHEMA_VERSION}
+# Self-destruct timers for our own channel posts. Kept in the store, not in the process: a
+# bare asyncio task sleeping for ten minutes dies with a redeploy, and the message is then
+# stranded forever. A due time on disk plus a sweep loop survives both a restart and the
+# garbage collector.
+MAX_DELETES = 200
 _LOADED = False
 
 # AI names we quietly count when a user talks about them.
@@ -108,6 +113,7 @@ def _load_unlocked() -> None:
             # Counters only, never text. Without this line a restart silently wiped the
             # self-improvement signals, which is the same bug the loader had for chats.
             _DATA["signals"] = raw.get("signals", {}) or {}
+            _DATA["deletes"] = raw.get("deletes", {}) or {}
             _DATA["seq"] = int(raw.get("seq", 0) or 0)
             _DATA["version"] = int(raw.get("version", 0) or 0)
             if _migrate():
@@ -183,6 +189,36 @@ def _flush() -> None:
 def flush() -> None:
     """Force an immediate write - call on shutdown so nothing is lost."""
     save(force=True)
+
+
+def add_delete(chat_id, message_id, due: float, tries: int = 0) -> None:
+    """Remember that one of our messages must be removed at `due` (epoch seconds)."""
+    load()
+    with _LOCK:
+        store = _DATA.setdefault("deletes", {})
+        store["%s:%s" % (chat_id, int(message_id))] = {
+            "chat": str(chat_id), "msg": int(message_id),
+            "due": float(due), "tries": int(tries)}
+        if len(store) > MAX_DELETES:
+            for k in sorted(store, key=lambda k: store[k].get("due", 0))[:len(store) - MAX_DELETES]:
+                store.pop(k, None)
+        save()
+
+
+def due_deletes(now=None) -> list:
+    """Every pending deletion whose time has come. Never raises."""
+    load()
+    now = time.time() if now is None else float(now)
+    with _LOCK:
+        store = _DATA.get("deletes") or {}
+        return [dict(row, key=k) for k, row in store.items()
+                if float(row.get("due", 0) or 0) <= now]
+
+
+def drop_delete(key: str) -> None:
+    with _LOCK:
+        if (_DATA.get("deletes") or {}).pop(key, None) is not None:
+            save()
 
 
 def health() -> dict:

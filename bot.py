@@ -5164,6 +5164,8 @@ def _boot_report() -> dict:
         "welcome_chats": sorted(WELCOME_CHATS),
         "channels": _CHANNEL_HEALTH,
         "channel_last_error": _CH_LAST_ERR,
+        "pending_deletes": (len(MEM.due_deletes(now=0)) if MEM is not None
+                            and hasattr(MEM, "due_deletes") else 0),
         "uptime_s": int(time.time() - _BOOT_AT),
         "last_error": _LAST_BOOT_ERROR,
         "features": _feature_report(),
@@ -11332,6 +11334,7 @@ async def _post_init(app) -> None:
     app.create_task(_cleanup_loop())
     app.create_task(_channel_nudge_loop(app.bot))      # no-op unless CHANNEL_NUDGE_ON
     app.create_task(_channels_health_task(app.bot))    # says out loud if posting is blocked
+    app.create_task(_channel_delete_loop(app.bot))     # removes temporary channel posts
     app.create_task(_proactive_loop(app.bot))          # no-op unless opted in
     app.create_task(_reminder_loop())                  # delivers reminders when due
     global _UA_BOT
@@ -12224,7 +12227,7 @@ async def _spam_guard(u, c) -> bool:
                              f"baar mute milega.")
         try:
             sent = await c.bot.send_message(chat_id=chat.id, text=warn)
-            asyncio.create_task(_self_delete(c.bot, chat.id, sent.message_id, 20))
+            _spawn(_self_delete(c.bot, chat.id, sent.message_id, 20))
         except Exception as e:  # noqa: BLE001
             log.debug("spam warning failed: %s", e)
     elif SPAM_ACTION == "mute":
@@ -12279,7 +12282,9 @@ async def _self_delete(bot, chat_id: int, message_id: int, after: float) -> None
         await asyncio.sleep(after)
         await bot.delete_message(chat_id=chat_id, message_id=message_id)
     except Exception as e:  # noqa: BLE001
-        log.debug("self-delete failed: %s", e)
+        # DEBUG hid this completely: a message that never deleted looked like success.
+        log.warning("self-delete failed (chat=%s msg=%s): %s", chat_id, message_id,
+                    str(e)[:150])
 
 
 # ---- B. malicious files and links ------------------------------------------------------
@@ -12495,7 +12500,7 @@ async def _safety_guard(u, c, text: str, media) -> bool:
                            f"Galti se hua ho to admin dobara bhej sakta hai.")
     try:
         sent = await c.bot.send_message(chat_id=chat.id, text=notice)
-        asyncio.create_task(_self_delete(c.bot, chat.id, sent.message_id, 30))
+        _spawn(_self_delete(c.bot, chat.id, sent.message_id, 30))
     except Exception as e:  # noqa: BLE001
         log.debug("safety notice failed: %s", e)
     await _tell_owner(c, f"🛡 BLOCKED in \"{chat.title}\": {who} (ID {user.id})\n"
@@ -13140,6 +13145,23 @@ _CHANNEL_HEALTH: list = []     # filled at boot: can the bot actually post where
 _CH_LAST_ERR: str = ""         # the last channel send error, shown by /nudge
 _CH_TOLD: dict = {}            # chat -> epoch, so a broken channel is reported once an hour
 _CH_JOIN_AT: dict = {}         # channel id -> epoch of the last join nudge (cooldown)
+_BG_TASKS: set = set()         # strong references, see _spawn()
+CH_DELETE_SWEEP = max(5.0, float(os.environ.get("CHANNEL_DELETE_SWEEP", "20") or "20"))
+CH_DELETE_TRIES = max(1, int(os.environ.get("CHANNEL_DELETE_TRIES", "5") or "5"))
+
+
+def _spawn(coro):
+    """Run a coroutine in the background and keep a STRONG reference to the task.
+
+    asyncio holds only a weak reference to a task, so `asyncio.create_task(...)` with the
+    result thrown away can be garbage-collected mid-flight - the documented example is
+    exactly a long sleep. That is why the nudge never deleted itself: the 10-minute timer
+    was eligible for collection the moment it was created.
+    """
+    task = asyncio.create_task(coro)
+    _BG_TASKS.add(task)
+    task.add_done_callback(_BG_TASKS.discard)
+    return task
 
 
 def _channels_target(value) -> str:
@@ -13241,8 +13263,52 @@ async def _channel_join_nudge(bot, chat) -> None:
         log.info("channel join nudge skipped - %.0fs of cooldown left", left)
         return
     _CH_JOIN_AT[getattr(chat, "id", 0)] = now
-    log.info("channel join in Lab -> posting the nudge")
-    await _channel_nudge_once(bot, quiet=True)
+    log.info("channel join in Lab -> posting the nudge (deleting in %.0fs)", CH.JOIN_TTL)
+    await _channel_nudge_once(bot, quiet=True, ttl=CH.JOIN_TTL)
+
+
+async def _channel_delete_once(bot) -> int:
+    """One sweep: delete every pending channel message that is due. Returns how many went."""
+    if MEM is None or not hasattr(MEM, "due_deletes"):
+        return 0
+    removed = 0
+    for row in MEM.due_deletes():
+        chat, mid = row.get("chat"), row.get("msg")
+        try:
+            await bot.delete_message(chat_id=chat, message_id=int(mid))
+            MEM.drop_delete(row["key"])
+            removed += 1
+            log.info("channel delete: removed msg %s in %s", mid, chat)
+        except Exception as e:  # noqa: BLE001
+            msg = str(e)
+            if "not found" in msg.lower() or "message to delete" in msg.lower():
+                MEM.drop_delete(row["key"])          # already gone - nothing to retry
+                continue
+            tries = int(row.get("tries", 0)) + 1
+            if tries >= CH_DELETE_TRIES:
+                MEM.drop_delete(row["key"])
+                log.warning("channel delete: giving up on msg %s in %s after %d tries (%s)",
+                            mid, chat, tries, msg[:120])
+                await _dm_owner(bot, "Lab/Feed ka ek purana post delete nahi ho paya (%s).\n"
+                                     "Error: %s\nBot ko 'Delete messages' right chahiye."
+                                % (chat, msg[:150]), key="lab-delete")
+            else:
+                MEM.add_delete(chat, mid, time.time() + 60, tries)
+                log.warning("channel delete failed (%s) - retry %d", msg[:120], tries)
+    return removed
+
+
+async def _channel_delete_loop(bot) -> None:
+    """Keep sweeping. The due times live in the memory store, so a restart loses nothing."""
+    if MEM is None or not hasattr(MEM, "due_deletes"):
+        log.info("channel delete sweep: off (no memory store)")
+        return
+    while True:
+        await asyncio.sleep(CH_DELETE_SWEEP)
+        try:
+            await _channel_delete_once(bot)
+        except Exception as e:  # noqa: BLE001
+            log.warning("channel delete sweep failed: %s", str(e)[:150])
 
 
 async def _channels_health(bot) -> list:
@@ -13401,10 +13467,10 @@ async def on_channel_post(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
         for k in sorted(_CH_SEEN, key=lambda k: _CH_SEEN[k])[:-_CH_SEEN_MAX]:
             _CH_SEEN.pop(k, None)
     log.info("channel post in Lab (msg %s) -> redistributing", post.message_id)
-    asyncio.create_task(_channels_redistribute(c.bot, post))
+    _spawn(_channels_redistribute(c.bot, post))
 
 
-async def _channel_nudge_once(bot, quiet: bool = False):
+async def _channel_nudge_once(bot, quiet: bool = False, ttl: float = None):
     """The one small nudge Lab gets, removed again after CHANNEL_NUDGE_TTL seconds.
 
     Returns the posted Message, or None. A failure used to be invisible; now it is logged,
@@ -13419,11 +13485,15 @@ async def _channel_nudge_once(bot, quiet: bool = False):
                                  "ya 'Post messages' right nahi hai. /diag aur /nudge dekho."
                             % (target, _CH_LAST_ERR or "unknown"), key="lab-nudge")
         return None
+    ttl = CH.NUDGE_TTL if ttl is None else ttl
     log.info("channel nudge posted in Lab (msg %s); deleting in %.0fs",
-             getattr(msg, "message_id", "?"), CH.NUDGE_TTL)
-    # As a task, not an await: _self_delete sleeps for the whole TTL, and awaiting it here
-    # would hold the nudge loop for ten minutes every cycle.
-    asyncio.create_task(_self_delete(bot, target, msg.message_id, CH.NUDGE_TTL))
+             getattr(msg, "message_id", "?"), ttl)
+    # A due time in the store, not a sleeping task: the sweep loop deletes it, so a redeploy
+    # in the meantime cannot strand the message in the channel.
+    if MEM is not None and hasattr(MEM, "add_delete"):
+        MEM.add_delete(target, msg.message_id, time.time() + ttl)
+    else:
+        _spawn(_self_delete(bot, target, msg.message_id, ttl))
     return msg
 
 
