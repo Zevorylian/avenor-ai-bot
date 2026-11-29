@@ -60,6 +60,8 @@ services:
       - key: CLUB_CHAT
         value: AvenorClub
       - key: CHANNEL_NUDGE_EVERY
-        value: "43200"
+        value: "187200"
+      - key: CHANNEL_NUDGE_JITTER
+        value: "14400"
       - key: CHANNEL_NUDGE_TTL
         value: "600"
