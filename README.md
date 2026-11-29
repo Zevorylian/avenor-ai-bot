@@ -323,9 +323,30 @@ certain line; a plain notice beats a wrong one.
 **Club does not get the announcement by default.** Club is a conversation, and a notice dropped into
 a group interrupts it. Set `CHANNEL_POST_CLUB=true` if you want the copy as well.
 
-**The bot posts almost nothing in Lab.** Once every `CHANNEL_NUDGE_EVERY` (default 12h) it puts one
-two-line nudge with Club and Feed buttons there and deletes it again after `CHANNEL_NUDGE_TTL`
-(default 10 minutes). That is the whole footprint. Set `CHANNEL_NUDGE_ON=false` to remove it too.
+**The bot posts almost nothing in Lab.** One two-line nudge with the Club and Feed buttons, deleted
+again after `CHANNEL_NUDGE_TTL` (default 10 minutes). The gap is **48-56 hours**: a 52-hour base
+(`CHANNEL_NUDGE_EVERY`) with a symmetric ±4-hour jitter (`CHANNEL_NUDGE_JITTER`), so it lands inside
+that window and never runs on clockwork. The first one goes out `CHANNEL_NUDGE_FIRST` (20s) after a
+start, not three minutes later. Set `CHANNEL_NUDGE_ON=false` to remove it entirely.
+
+**Posting failures are loud, not silent.** At boot the bot checks every configured chat with
+`getChat` + `getChatMember` and logs one line per chat — `OK - the bot can post there`, or
+`CANNOT POST - bot is not an administrator of this channel`. The same rows appear in `/status`
+under `channels`, a broken setup is DMed to the owner once an hour, and `/nudge` (owner) posts the
+nudge immediately and prints the exact Telegram error if it fails. A bot that is a plain member of a
+channel cannot post there at all — it must be an administrator with **Post messages**.
+
+**A channel join DOES reach the bot — and gets the nudge.** Two different mechanisms are easy to
+confuse: `new_chat_members` (a service message) never fires in a channel, but the `chat_member`
+update (`ChatMemberUpdated`) does, provided the bot is an administrator and `chat_member` is in
+`allowed_updates`. Both are true here (`run_polling(allowed_updates=Update.ALL_TYPES)`), so when
+someone joins Lab the bot posts the same two-line nudge with the Club and Feed buttons and deletes
+it after `CHANNEL_NUDGE_TTL`. `CHANNEL_JOIN_COOLDOWN` (default 10 minutes) stops a wave of joins
+turning the channel into a bot feed.
+
+The **welcome card** still goes to Club only, and that is a privacy rule, not a platform one: the
+card prints the member's name and Telegram ID, and a channel post is public, so it would publish
+their ID to every subscriber. The nudge names nobody.
 
 **A join welcome is sent to the group only.** It never fires in a channel: a channel post is public,
 so a welcome card there is spam for every other subscriber, and repeated membership changes made it

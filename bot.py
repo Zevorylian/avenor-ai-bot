@@ -5162,6 +5162,8 @@ def _boot_report() -> dict:
         "live_models": list(GEMINI_LIVE_MODELS),
         "pollinations_text": bool(POLLINATIONS_TEXT_ENABLED),
         "welcome_chats": sorted(WELCOME_CHATS),
+        "channels": _CHANNEL_HEALTH,
+        "channel_last_error": _CH_LAST_ERR,
         "uptime_s": int(time.time() - _BOOT_AT),
         "last_error": _LAST_BOOT_ERROR,
         "features": _feature_report(),
@@ -5367,6 +5369,7 @@ OWNER_COMMANDS = [
     ("voicecreate", "Design a custom voice"),
     ("voicelist", "Your custom voices"),
     ("voicefind", "Search 2000+ voices"),
+    ("nudge", "Post the Lab nudge now (owner)"),
 ]
 
 AI_HELP = ("🤖 *How to use the AI*\n\nJust type anything and send, for example:\n"
@@ -7429,20 +7432,29 @@ async def on_chat_member(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
     if cm is None:
         return
     old, new = cm.old_chat_member.status, cm.new_chat_member.status
-    log.info("chat_member update: %s -> %s", old, new)
+    # The chat TYPE is logged on purpose: whether Telegram delivers chat_member for a channel
+    # was the one open question, and this line settles it from the log alone.
+    log.info("chat_member update: chat=%s type=%s title=%r %s -> %s",
+             getattr(cm.chat, "id", ""), getattr(cm.chat, "type", ""),
+             getattr(cm.chat, "title", ""), old, new)
     member = cm.new_chat_member.user
     if new in ("member", "administrator", "creator", "restricted"):
         remember_member(cm.chat.id, member)
     for _k in [k for k in _CHAT_INFO if (k[0] if isinstance(k, tuple) else k) == cm.chat.id]:
         _CHAT_INFO.pop(_k, None)          # both the with-IDs and the names-only variant
-    if old in ("left", "kicked") and new in ("member", "administrator", "creator", "restricted"):
-        if not _welcome_allowed(cm.chat):
-            log.info("no welcome for %s (%s) - a channel, or not in WELCOME_CHATS",
-                     getattr(cm.chat, "title", "") or getattr(cm.chat, "id", ""),
-                     getattr(cm.chat, "type", ""))
-            return
-        log.info("New member: %s (%s) -> sending welcome", member.full_name, member.id)
-        await send_welcome(c.bot, cm.chat.id, member)
+    if not CH.is_join_transition(old, new):
+        return
+    if (getattr(cm.chat, "type", "") or "") == "channel":
+        # A channel gets the small self-deleting nudge, never the welcome card.
+        await _channel_join_nudge(c.bot, cm.chat)
+        return
+    if not _welcome_allowed(cm.chat):
+        log.info("no welcome for %s (%s) - not in WELCOME_CHATS",
+                 getattr(cm.chat, "title", "") or getattr(cm.chat, "id", ""),
+                 getattr(cm.chat, "type", ""))
+        return
+    log.info("New member: %s (%s) -> sending welcome", member.full_name, member.id)
+    await send_welcome(c.bot, cm.chat.id, member)
 
 
 _ERR_TOLD: dict = {}
@@ -11319,6 +11331,7 @@ async def _post_init(app) -> None:
         log.debug("could not read the bot username: %s", e)
     app.create_task(_cleanup_loop())
     app.create_task(_channel_nudge_loop(app.bot))      # no-op unless CHANNEL_NUDGE_ON
+    app.create_task(_channels_health_task(app.bot))    # says out loud if posting is blocked
     app.create_task(_proactive_loop(app.bot))          # no-op unless opted in
     app.create_task(_reminder_loop())                  # delivers reminders when due
     global _UA_BOT
@@ -11354,7 +11367,7 @@ async def _setup_commands(app) -> None:
 
     # The owner gets three extra commands, not six: /voicecreate, /voicelist and
     # /voicefind are rare enough to live behind /menu.
-    _extra = {"brain", "improve", "diag"}
+    _extra = {"brain", "improve", "diag", "nudge"}
     owner_list = public + [BotCommand(c, d) for c, d in OWNER_COMMANDS if c in _extra]
     for oid in OWNER_IDS:
         try:
@@ -13123,6 +13136,10 @@ async def _improve_button(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
 # for chat.type == "channel" (see the guard there). Only this section touches channels.
 _CH_SEEN: dict = {}            # Lab message_id -> epoch, so one post is never posted twice
 _CH_SEEN_MAX = 200
+_CHANNEL_HEALTH: list = []     # filled at boot: can the bot actually post where it is told to
+_CH_LAST_ERR: str = ""         # the last channel send error, shown by /nudge
+_CH_TOLD: dict = {}            # chat -> epoch, so a broken channel is reported once an hour
+_CH_JOIN_AT: dict = {}         # channel id -> epoch of the last join nudge (cooldown)
 
 
 def _channels_target(value) -> str:
@@ -13176,8 +13193,113 @@ async def _channels_send(bot, target: str, text: str, buttons=None, photo_id: st
                                       reply_markup=markup,
                                       link_preview_options=_NO_PREVIEW)
     except Exception as e:  # noqa: BLE001
-        log.warning("channel post to %s failed: %s", target, str(e)[:150])
+        global _CH_LAST_ERR
+        _CH_LAST_ERR = "%s: %s" % (type(e).__name__, str(e)[:200])
+        log.warning("channel post to %s failed: %s", target, _CH_LAST_ERR)
         return None
+
+
+async def _dm_owner(bot, text: str, key: str = "channel") -> None:
+    """Tell the owner something went wrong, at most once an hour per key."""
+    if not OWNER_IDS:
+        return
+    now = time.time()
+    if now - _CH_TOLD.get(key, 0.0) < 3600:
+        return
+    _CH_TOLD[key] = now
+    for oid in list(OWNER_IDS)[:2]:
+        try:
+            await bot.send_message(chat_id=oid, text=text[:3500])
+            return
+        except Exception as e:  # noqa: BLE001
+            log.debug("owner DM failed: %s", e)
+
+
+async def _channel_join_nudge(bot, chat) -> None:
+    """Somebody joined a channel: post the same small nudge, then delete it.
+
+    This is possible for channels. `new_chat_members` service messages never fire there, but
+    the `chat_member` update (ChatMemberUpdated) does, as long as the bot is an administrator
+    and "chat_member" is in allowed_updates - both true here. An earlier version of this file
+    refused every channel join because it confused the two mechanisms, which is why nothing
+    ever appeared.
+
+    Deliberately NOT the welcome card: that card prints the member's name and Telegram ID,
+    and a channel post is public, so it would publish their ID to every subscriber. The nudge
+    names nobody.
+    """
+    if not CH.JOIN_NUDGE_ON:
+        return
+    if not CH.is_lab(chat):
+        log.info("channel join in %s (%s) - not Lab, so no nudge",
+                 getattr(chat, "title", ""), getattr(chat, "id", ""))
+        return
+    now = time.time()
+    last = _CH_JOIN_AT.get(getattr(chat, "id", 0), 0.0)
+    left = CH.JOIN_NUDGE_COOLDOWN - (now - last)
+    if last and left > 0:
+        log.info("channel join nudge skipped - %.0fs of cooldown left", left)
+        return
+    _CH_JOIN_AT[getattr(chat, "id", 0)] = now
+    log.info("channel join in Lab -> posting the nudge")
+    await _channel_nudge_once(bot, quiet=True)
+
+
+async def _channels_health(bot) -> list:
+    """Can the bot actually post where it is configured to? This is the honest diagnosis.
+
+    "The nudge never appears" has one overwhelmingly likely cause: the bot is not an
+    administrator of that channel, or is an administrator without the 'Post messages'
+    right, so Telegram refuses every send. No code change can fix that - but it must stop
+    being silent, so it is logged at boot, shown in /status, and /nudge prints it.
+    """
+    out = []
+    for label, value in (("Lab", CH.LAB), ("Feed", CH.FEED), ("Club", CH.CLUB)):
+        target = _channels_target(value)
+        row = {"chat": label, "target": target, "ok": False, "why": ""}
+        try:
+            chat = await bot.get_chat(target)
+            row["id"] = getattr(chat, "id", None)
+            row["title"] = getattr(chat, "title", "") or ""
+            member = await bot.get_chat_member(target, getattr(bot, "id", 0))
+            status = getattr(member, "status", "")
+            row["status"] = status
+            if label == "Club":
+                row["ok"] = status in ("creator", "administrator", "member")
+                if not row["ok"]:
+                    row["why"] = "bot is not in this group"
+            else:
+                can_post = bool(getattr(member, "can_post_messages", False))
+                row["can_post"] = can_post
+                row["ok"] = status == "creator" or (status == "administrator" and can_post)
+                if status not in ("creator", "administrator"):
+                    row["why"] = ("bot is not an administrator of this channel - Telegram "
+                                  "refuses every post")
+                elif not can_post:
+                    row["why"] = "administrator without the 'Post messages' right"
+        except Exception as e:  # noqa: BLE001
+            row["why"] = "unreachable: %s" % str(e)[:100]
+        out.append(row)
+        if row["ok"]:
+            log.info("channel health: %s (%s) OK - the bot can post there", label, target)
+        else:
+            log.warning("channel health: %s (%s) CANNOT POST - %s", label, target, row["why"])
+    return out
+
+
+async def _channels_health_task(bot) -> None:
+    global _CHANNEL_HEALTH
+    await asyncio.sleep(5)
+    try:
+        _CHANNEL_HEALTH = await _channels_health(bot)
+        broken = [r for r in _CHANNEL_HEALTH if not r.get("ok")]
+        if broken:
+            await _dm_owner(bot, "Channel setup problem:\n" + "\n".join(
+                "- %s (%s): %s" % (r["chat"], r["target"], r["why"]) for r in broken) +
+                "\n\nFix: bot ko us channel/group me administrator banao"
+                " ('Post messages' right ke saath).")
+    except Exception as e:  # noqa: BLE001
+        log.warning("channel health check failed: %s", str(e)[:150])
 
 
 def _channels_source(post) -> tuple:
@@ -13282,17 +13404,27 @@ async def on_channel_post(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
     asyncio.create_task(_channels_redistribute(c.bot, post))
 
 
-async def _channel_nudge_once(bot) -> None:
-    """The one small nudge Lab gets, removed again after CHANNEL_NUDGE_TTL seconds."""
+async def _channel_nudge_once(bot, quiet: bool = False):
+    """The one small nudge Lab gets, removed again after CHANNEL_NUDGE_TTL seconds.
+
+    Returns the posted Message, or None. A failure used to be invisible; now it is logged,
+    kept for /nudge, and DMed to the owner once an hour.
+    """
     target = _channels_target(CH.LAB)
     msg = await _channels_send(bot, target, CH.nudge_text(), CH.nudge_buttons())
     if msg is None:
-        return
+        if not quiet:
+            await _dm_owner(bot, "Lab me nudge post nahi hua (%s).\nError: %s\n\n"
+                                 "Sabse aam wajah: bot us channel ka administrator nahi hai, "
+                                 "ya 'Post messages' right nahi hai. /diag aur /nudge dekho."
+                            % (target, _CH_LAST_ERR or "unknown"), key="lab-nudge")
+        return None
     log.info("channel nudge posted in Lab (msg %s); deleting in %.0fs",
              getattr(msg, "message_id", "?"), CH.NUDGE_TTL)
     # As a task, not an await: _self_delete sleeps for the whole TTL, and awaiting it here
     # would hold the nudge loop for ten minutes every cycle.
     asyncio.create_task(_self_delete(bot, target, msg.message_id, CH.NUDGE_TTL))
+    return msg
 
 
 async def _channel_nudge_loop(bot) -> None:
@@ -13300,13 +13432,36 @@ async def _channel_nudge_loop(bot) -> None:
     if not CH.NUDGE_ON:
         log.info("channel nudge: off (CHANNEL_NUDGE_ON=false)")
         return
-    await asyncio.sleep(180)               # let startup settle before the first post
+    await asyncio.sleep(CH.NUDGE_FIRST)    # 20s, not three minutes: a deploy must not look dead
     while True:
         try:
             await _channel_nudge_once(bot)
         except Exception as e:  # noqa: BLE001
             log.warning("channel nudge failed: %s", str(e)[:150])
-        await asyncio.sleep(CH.NUDGE_EVERY)
+        gap = CH.next_interval(random.random())
+        log.info("channel nudge: next one in %.1f hours", gap / 3600.0)
+        await asyncio.sleep(gap)
+
+
+async def cmd_nudge(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
+    """Owner-only: post the Lab nudge right now and say exactly what happened."""
+    if not is_owner(u.effective_user):
+        await _send_plain(c.bot, u.effective_chat.id, "That command is owner-only.")
+        return
+    target = _channels_target(CH.LAB)
+    await _send_plain(c.bot, u.effective_chat.id, "Lab (%s) me nudge post kar raha hoon…" % target)
+    msg = await _channel_nudge_once(c.bot, quiet=True)
+    if msg is None:
+        await _send_plain(c.bot, u.effective_chat.id,
+                          "Post FAIL ho gaya.\n\nChat: %s\nError: %s\n\n"
+                          "Sabse aam wajah: bot us channel ka administrator nahi hai, ya "
+                          "'Post messages' right nahi hai. Telegram me channel → "
+                          "Administrators me bot ko add karke 'Post messages' on karo."
+                          % (target, _CH_LAST_ERR or "unknown"))
+        return
+    await _send_plain(c.bot, u.effective_chat.id,
+                      "Ho gaya. Lab me message chala gaya, %.0f minute baad khud delete ho "
+                      "jayega." % (CH.NUDGE_TTL / 60.0))
 
 
 async def cmd_channels(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
@@ -13376,6 +13531,7 @@ def _build_app() -> Application:
     app.add_handler(CommandHandler("voicelist", cmd_voicelist))
     app.add_handler(CommandHandler("voicefind", cmd_voicefind))
     app.add_handler(CommandHandler("channels", cmd_channels))
+    app.add_handler(CommandHandler("nudge", cmd_nudge))
     app.add_handler(CommandHandler("myphoto", cmd_myphoto))
     app.add_handler(CommandHandler("logo", cmd_logo))
     app.add_handler(CallbackQueryHandler(on_button))

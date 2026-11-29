@@ -35,7 +35,9 @@ import urllib.parse
 
 __all__ = [
     "LAB", "FEED", "CLUB",
-    "REDISTRIBUTE_ON", "POST_CLUB", "NUDGE_ON", "NUDGE_EVERY", "NUDGE_TTL", "MAX_CHARS",
+    "REDISTRIBUTE_ON", "POST_CLUB", "NUDGE_ON", "NUDGE_EVERY", "NUDGE_JITTER",
+    "NUDGE_TTL", "NUDGE_FIRST", "next_interval",
+    "JOIN_NUDGE_ON", "JOIN_NUDGE_COOLDOWN", "is_join_transition", "MAX_CHARS",
     "norm_handle", "chat_url", "is_lab", "is_feed", "is_club",
     "extract_links", "pick_primary_link", "auto_button_label", "lab_post_url",
     "file_facts", "file_line", "download_button",
@@ -66,12 +68,24 @@ REDISTRIBUTE_ON = _flag("CHANNEL_REDISTRIBUTE_ON", True)
 # group interrupts it, so the copy is off unless someone asks for it.
 POST_CLUB = _flag("CHANNEL_POST_CLUB", False)
 
-# Lab gets one small self-deleting nudge and nothing else. Twelve hours is deliberately
-# sparse: a channel that pings its subscribers for the bot's benefit is a channel people
-# mute.
+# Lab gets one small self-deleting nudge and nothing else. The owner asked for a gap of
+# 48-56 hours, so the base is 52h with a symmetric +/-4h jitter - inside his window, and not
+# clockwork, which is what makes a channel feel automated.
 NUDGE_ON = _flag("CHANNEL_NUDGE_ON", True)
-NUDGE_EVERY = max(600.0, float(_env("CHANNEL_NUDGE_EVERY", "43200") or "43200"))
+NUDGE_EVERY = max(600.0, float(_env("CHANNEL_NUDGE_EVERY", "187200") or "187200"))
+NUDGE_JITTER = max(0.0, float(_env("CHANNEL_NUDGE_JITTER", "14400") or "14400"))
 NUDGE_TTL = max(60.0, float(_env("CHANNEL_NUDGE_TTL", "600") or "600"))
+# How long after a start the FIRST nudge goes out. It used to be three minutes, which meant
+# a deploy looked broken for three minutes and the owner had no way to tell.
+NUDGE_FIRST = max(5.0, float(_env("CHANNEL_NUDGE_FIRST", "20") or "20"))
+
+# A person joining the channel gets the same nudge, immediately, then it deletes itself.
+# This IS available for channels: `new_chat_members` never fires there, but the
+# `chat_member` update (ChatMemberUpdated) does, as long as the bot is an administrator and
+# `chat_member` is in allowed_updates. The cooldown is what stops a join wave turning the
+# channel into a bot feed.
+JOIN_NUDGE_ON = _flag("CHANNEL_JOIN_NUDGE", True)
+JOIN_NUDGE_COOLDOWN = max(0.0, float(_env("CHANNEL_JOIN_COOLDOWN", "600") or "600"))
 
 MAX_CHARS = max(200, min(3000, int(_env("CHANNEL_MAX_CHARS", "900") or "900")))
 
@@ -247,6 +261,30 @@ def nudge_text() -> str:
     """The one small post Lab gets. Two lines, no pitch, nothing to scroll."""
     return ("Club me roz charcha aur naye updates.\n"
             "Feed me sirf naye apps aur releases - bina shor ke.")
+
+
+_MEMBER_STATES = ("member", "administrator", "creator", "restricted")
+
+
+def is_join_transition(old_status, new_status) -> bool:
+    """Did this ChatMemberUpdated mean "somebody just joined"? Pure and total.
+
+    A channel reports a subscriber as `member`; a group can report `restricted` too. Leaving
+    and rejoining must count, because the person is seeing the channel for the first time
+    again.
+    """
+    old = str(old_status or "").lower()
+    new = str(new_status or "").lower()
+    return old in ("left", "kicked") and new in _MEMBER_STATES
+
+
+def next_interval(rand: float) -> float:
+    """Seconds until the next nudge: NUDGE_EVERY +/- NUDGE_JITTER. Pure, so it can be tested.
+
+    `rand` is a 0..1 number from the caller; 0 gives the shortest gap, 1 the longest.
+    """
+    r = min(1.0, max(0.0, float(rand)))
+    return max(60.0, NUDGE_EVERY + (r * 2.0 - 1.0) * NUDGE_JITTER)
 
 
 def nudge_buttons() -> list:
