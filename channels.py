@@ -44,6 +44,7 @@ __all__ = [
     "file_facts", "file_line", "download_button",
     "nudge_text", "nudge_buttons", "feed_prompt", "club_prompt",
     "parse_rewrite", "clean_rewrite", "one_line", "details",
+    "is_boilerplate", "strip_boilerplate", "quality_problem",
 ]
 
 
@@ -344,6 +345,72 @@ _TAG_RE = re.compile(r"\[\/?(?:file|book|search|react|remember|quote|skip|image|
                      r"calc|convert|date|time|voice)\b[^\]]*\]", re.I)
 
 
+# Release-template noise. A Lab post often carries a version table, a "Platform:" row, a
+# credit line and a "NEW RELEASE" banner. Those are decoration, not information, and a model
+# told to "use only the source" faithfully copies them - which is how a Feed notice ended up
+# reading like a form instead of a release note.
+_BOILERPLATE_RES = (
+    re.compile(r"^\s*platform\s*:", re.I),
+    re.compile(r"^\s*\[?\s*credit\b", re.I),
+    re.compile(r"^\s*new\s*release\s*$", re.I),
+    re.compile(r"^\s*(?:version|ver)\s*:", re.I),
+    re.compile(r"^\s*[\w .]{0,24}[·•]\s*v?\d[\w.]*\s*[·•]\s*\d+\s*$", re.I),
+    re.compile(r"^[\s\"'\u201c\u201d\u00b7\u2022\-\u2014_]+$"),
+)
+
+_HYPE_RE = re.compile(
+    r"\b(?:powerful|amazing|awesome|must[- ]have|best[- ]in[- ]class|revolutionary|"
+    r"cutting[- ]edge|seamless|game[- ]changer|ultimate|unleash\w*)\b", re.I)
+
+
+def _norm_line(line: str) -> str:
+    """Strip the decorative quotes Telegram posts are full of before matching."""
+    return (line or "").strip().strip("\"'\u201c\u201d\u00ab\u00bb").strip()
+
+
+def is_boilerplate(line: str) -> bool:
+    """A release-template line that carries no information. Pure."""
+    raw = (line or "").strip()
+    if not raw:
+        return False                 # a blank line is structure, not decoration
+    t = _norm_line(raw)
+    if not t:
+        return True                  # the line was nothing but quotes/punctuation
+    return any(r.search(t) for r in _BOILERPLATE_RES)
+
+
+def strip_boilerplate(text: str) -> str:
+    """Drop the template rows from a source post before anything is written from it."""
+    keep = []
+    for line in (text or "").splitlines():
+        if is_boilerplate(line):
+            continue
+        keep.append(line.rstrip())
+    while keep and not keep[-1].strip():
+        keep.pop()
+    while keep and not keep[0].strip():
+        keep.pop(0)
+    return "\n".join(keep).strip()
+
+
+def quality_problem(text: str) -> str:
+    """Why this rewritten post is not good enough to publish. '' means it is fine.
+
+    A gate, not an opinion: the owner's complaint was that Feed notices read generic, and a
+    generic notice is worse than the plain caption it replaced.
+    """
+    t = (text or "").strip()
+    if len(t) < 60:
+        return "too short to be a release note"
+    if any(is_boilerplate(line) for line in t.splitlines()):
+        return "template leftovers"
+    if _HYPE_RE.search(t):
+        return "hype words instead of facts"
+    if t.count("\n") == 0 and len(t) > 320:
+        return "one long unbroken line"
+    return ""
+
+
 def clean_rewrite(text: str) -> str:
     """Make model output safe to post: no headings, no action tags, no wall of newlines."""
     t = _TAG_RE.sub("", text or "")
@@ -386,9 +453,16 @@ def _prompt(source: str, context: str, link: str, facts) -> str:
     parts = [
         "Rewrite one Telegram post for two different chats. Reply in exactly this shape "
         "and nothing else:\nFEED:\n<the channel version>\nCLUB:\n<the group version>\n",
-        "FEED is a broadcast channel of information and updates: the first line says what "
-        "the upload is, then two or three short lines of what it does and who it is for. "
-        "No question, no call to comment.",
+        "FEED is a broadcast channel of information and updates. Line one is the name and "
+        "version, then one clause saying what it is. Then two or three lines: what it "
+        "actually does, and who it is for. Use only what the source or the file facts "
+        "establish - never pad.",
+        "Never write, in either version: a version table, a 'Platform:' row, a credit line, "
+        "a 'NEW RELEASE' banner, a line of only punctuation or quotes, or hype adjectives "
+        "(powerful, amazing, must-have, seamless, ultimate, revolutionary). Those are not "
+        "information and a reader skips them.",
+        "If the source does not say what the app does, write what is certain and stop. A "
+        "short true post beats a long vague one.",
         "CLUB is a discussion group: two or three lines, conversational, and end with one "
         "real question a member could answer in a sentence.",
         _REWRITE_RULES.format(max_chars=MAX_CHARS),
@@ -396,7 +470,8 @@ def _prompt(source: str, context: str, link: str, facts) -> str:
     if facts:
         parts.append("WHAT WAS UPLOADED (certain, use it): " + facts.get("name", "file") +
                      " - " + file_line(facts))
-    parts.append("SOURCE POST:\n" + (source or "(no text - only a file)").strip()[:2000])
+    body = strip_boilerplate(source) or (source or "").strip()
+    parts.append("SOURCE POST:\n" + (body or "(no text - only a file)")[:2000])
     if link:
         parts.append("LINK IN THE POST: " + link)
     if context:

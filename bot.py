@@ -876,7 +876,27 @@ logging.basicConfig(format="%(asctime)s | %(levelname)s | %(name)s | %(message)s
 logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger(LOG_NAME)
 
-client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
+def _genai_client(key: str):
+    """Build the Gemini client on the API version this file was written for.
+
+    google-genai 3.0.0 (2026-11-06) changed the Gemini Developer API default from v1beta to
+    v1. The Live API, explicit context caching and some -preview models exist ONLY on
+    v1beta, and this file uses them: GEMINI_LIVE_MODELS is all preview ids and the chain
+    carries gemini-3-flash-preview. requirements.txt allows any 2.x+, so a fresh deploy
+    silently installed 3.x and those calls started returning 404. Pinning the version here
+    is what the 3.0.0 release notes recommend, and unlike an upper bound it keeps the SDK
+    upgradeable.
+    """
+    try:
+        return genai.Client(api_key=key,
+                            http_options=types.HttpOptions(api_version="v1beta"))
+    except Exception as e:  # noqa: BLE001
+        log.warning("could not pin api_version=v1beta (%s) - using the SDK default",
+                    str(e)[:120])
+        return genai.Client(api_key=key)
+
+
+client = _genai_client(GEMINI_API_KEY) if GEMINI_API_KEY else None
 # Reused HTTP clients (connection pooling) instead of a new client per request.
 HTTP = httpx.AsyncClient(timeout=CALL_TIMEOUT, follow_redirects=True)
 HTTP_STT = httpx.AsyncClient(timeout=90)
@@ -3082,7 +3102,28 @@ _FILE_PROMISE_RE = re.compile(
 _ATTACH_CLAIM_RE = re.compile(
     r"\b(?:ye\s*lo|yeh\s*lo|ye\s*le|open\s*kar\w*|browser\s*me(?:in)?|attached|"
     r"attach\s*kar\w*|download\s*kar\w*|file\s*bhej\w*|file\s*hai|isko\s*open|ise\s*open|"
-    r"open\s*it|download\s*it|the\s+file|this\s+file|ye\s*file)\b", re.I)
+    r"open\s*it|download\s*it|the\s+file|this\s+file|ye\s*file|"
+    # Claims that a file was CREATED or is READY when nothing was sent. "Maine
+    # NotificationPrefs.kt file generate ki hai" reached a user with no file and nothing
+    # after the colon, which is the worst kind of wrong: it looks like a delivery.
+    r"file\s*(?:generate|create|bana|bani|ready|save)|generate\s*(?:ki|kar)\w*|"
+    r"bana\s*(?:di|kar|ke)\s*hai|save\s*kar\s*(?:lo|le|ke)|file\s*ready)\b", re.I)
+
+
+def _drop_dangling_leadin(text: str) -> str:
+    """A reply ending on "ye raha ... :" promises content that never arrived.
+
+    The colon is the tell: everything after it was meant to be the answer, and there was
+    nothing. Dropping the line turns a broken delivery into a short honest one.
+    """
+    lines = (text or "").splitlines()
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if lines and lines[-1].rstrip().endswith((":", "\uff1a")):
+        lines.pop()
+        while lines and not lines[-1].strip():
+            lines.pop()
+    return "\n".join(lines).strip()
 
 
 def _strip_attachment_claims(text: str) -> str:
@@ -3092,7 +3133,7 @@ def _strip_attachment_claims(text: str) -> str:
     block is dropped (a file nobody asked for is worse), but the surrounding text still said
     "open it in your browser" - so the person was told to open something that never arrived.
     """
-    t = (text or "").strip()
+    t = _drop_dangling_leadin((text or "").strip())
     if not t:
         return ""
     parts = re.split(r"(?<=[.!?])\s+|\n+", t)
@@ -5363,6 +5404,7 @@ PUBLIC_COMMANDS = [
     ("id", "Your Telegram ID"),
     ("skills", "What I can do, with examples"),
     ("channels", "Club, Lab and Feed - the links"),
+    ("contact", "Send the owner a message"),
 ]
 OWNER_COMMANDS = [
     ("improve", "Propose a change to my own code (owner)"),
@@ -5960,6 +6002,9 @@ async def on_message(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
     if await _spam_guard(u, c):
         return
     if await _safety_guard(u, c, text, media):
+        return
+    # A /contact that is waiting for its detail: this message IS the detail.
+    if await _contact_capture(u, c, text):
         return
     mgid = getattr(msg, "media_group_id", None)
     if mgid and media and media.get("kind") == "image":
@@ -13447,14 +13492,18 @@ async def _channels_redistribute(bot, post) -> None:
         feed_text, club_text = CH.parse_rewrite(raw)
     except Exception as e:  # noqa: BLE001
         log.warning("channel rewrite failed: %s", str(e)[:120])
-    if not feed_text:
-        # No model, no rewrite: post exactly what the owner wrote, plus the one certain
-        # fact about the upload. A plain notice beats a wrong one, and both beat silence.
-        fallback = source or (facts.get("name", "") if facts else "") or "Naya upload"
-        if facts:
+    problem = CH.quality_problem(feed_text) if feed_text else "no rewrite came back"
+    if problem:
+        # A generic notice is worse than the caption it replaced, and the owner reported
+        # exactly that. Publish the cleaned source plus the one certain line instead, and say
+        # why in the log so a bad prompt is visible rather than published.
+        fallback = (CH.strip_boilerplate(source)
+                    or (facts.get("name", "") if facts else "") or "Naya upload")
+        if facts and CH.file_line(facts) not in fallback:
             fallback = (fallback + "\n" + CH.file_line(facts)).strip()
         feed_text = club_text = fallback
-        log.info("channel redistribute: posting the source text unrewritten")
+        log.info("channel redistribute: publishing the source caption, not the rewrite (%s)",
+                 problem)
 
     # The uploaded file stays in the Lab post - one copy, so it can never go stale. The
     # Download button is that permalink.
@@ -13539,27 +13588,48 @@ async def _channel_nudge_once(bot, quiet: bool = False, ttl: float = None,
     return msg
 
 
+async def _nudge_tick(bot) -> tuple:
+    """One scheduled-nudge decision. Returns (state, seconds_to_wait).
+
+    Split out of the loop so the restart rules can actually be tested:
+      scheduled - the store had no record, so the clock starts and nothing is posted
+      waiting   - a previous post exists and the next one is not due yet
+      posted    - the gap had passed and the post went out
+      skipped   - it was due but the floor refused it (should not happen; belt and braces)
+    """
+    target = _channels_target(CH.LAB)
+    last = _nudge_last_at(target)
+    if not last:
+        # No record at all: a brand-new install, or a redeploy onto an ephemeral disk where
+        # the store came back empty. Posting here is exactly the repeat that was reported,
+        # so start the clock instead. /nudge posts on demand.
+        _nudge_mark(target)
+        log.info("channel nudge: no previous post on record - starting the schedule instead "
+                 "of posting (use /nudge to post now)")
+        return "scheduled", 60.0
+    # Derived from the LAST POST, not from this process's start, and the jitter is seeded
+    # from that time so repeated wake-ups cannot drift it.
+    wait = CH.next_wait(last, time.time(), CH.stable_rand(last), CH.NUDGE_FIRST)
+    if wait > 0:
+        return "waiting", min(wait, 900.0)
+    msg = await _channel_nudge_once(bot, min_gap=CH.NUDGE_MIN_GAP)
+    return ("posted" if msg is not None else "skipped"), 60.0
+
+
 async def _channel_nudge_loop(bot) -> None:
     """Keep Lab's one line alive without turning the channel into a bot feed."""
     if not CH.NUDGE_ON:
         log.info("channel nudge: off (CHANNEL_NUDGE_ON=false)")
         return
-    target = _channels_target(CH.LAB)
     while True:
         try:
-            last = _nudge_last_at(target)
-            # Derived from the LAST POST, not from this process's start, and the jitter is
-            # seeded from that time so repeated wake-ups cannot drift it.
-            wait = CH.next_wait(last, time.time(), CH.stable_rand(last), CH.NUDGE_FIRST)
-            if wait > 0:
-                # Wake at least every 15 minutes: a restart must re-read the store, not
-                # sleep through a whole cycle.
-                await asyncio.sleep(min(wait, 900))
-                continue
-            await _channel_nudge_once(bot, min_gap=CH.NUDGE_MIN_GAP)
+            _state, wait = await _nudge_tick(bot)
         except Exception as e:  # noqa: BLE001
             log.warning("channel nudge failed: %s", str(e)[:150])
-            await asyncio.sleep(300)
+            wait = 300.0
+        # Never sleep longer than 15 minutes: a restart must re-read the store rather than
+        # sleep through a whole cycle, and never spin tighter than 30 seconds.
+        await asyncio.sleep(min(max(wait, 30.0), 900.0))
 
 
 async def cmd_nudge(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
@@ -13581,6 +13651,112 @@ async def cmd_nudge(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
     await _send_plain(c.bot, u.effective_chat.id,
                       "Ho gaya. Lab me message chala gaya, %.0f minute baad khud delete ho "
                       "jayega." % (CH.NUDGE_TTL / 60.0))
+
+
+# ---- /contact: a member's message reaches the owner, with the fields the owner asked for --
+_CONTACT_WAIT: dict = {}       # user id -> (deadline, chat id) while we wait for the detail
+_CONTACT_LAST: dict = {}       # user id -> epoch of their last delivered message
+CONTACT_COOLDOWN = float(os.environ.get("CONTACT_COOLDOWN", "1800") or "1800")
+CONTACT_MAX_CHARS = max(120, min(3000, int(os.environ.get("CONTACT_MAX_CHARS", "1500") or "1500")))
+CONTACT_WAIT_S = float(os.environ.get("CONTACT_WAIT", "900") or "900")
+
+_CONTACT_ASK = {
+    "en": ("What do you need from the owner? Send it all in one message: what you want, "
+           "what the problem is, and anything they need to know. I pass your words on "
+           "unchanged. Write cancel to stop."),
+    "hi": ("Owner se kya kaam hai? Ek hi message me pura likhiye: kya chahiye, kya dikkat "
+           "hai, aur jo unhe pata hona chahiye. Main aapka text jaisa hai waisa hi "
+           "pahuncha dunga. Rokne ke liye cancel likhiye."),
+    "hinglish": ("Owner se kya kaam hai? Ek hi message me pura detail likho - kya chahiye, "
+                 "kya problem hai, aur jo owner ko pata hona chahiye. Main tumhara text "
+                 "waisa hi aage bhej dunga.\n\nRokna ho to cancel likho."),
+}
+
+
+def _contact_block(user, detail: str) -> str:
+    """The exact shape the owner asked for: header, then Name / ID / Username / Detail."""
+    uname = getattr(user, "username", "") or ""
+    return ("\U0001F4E9 Avenor Bot - naya message\n"
+            "\n"
+            "Name: " + (getattr(user, "full_name", "") or "-") + "\n"
+            "ID: " + str(getattr(user, "id", "-")) + "\n"
+            "Username: " + (("@" + uname) if uname else "none") + "\n"
+            "Detail:\n" + (detail or "").strip()[:CONTACT_MAX_CHARS])
+
+
+async def _deliver_contact(bot, user, detail: str, chat_id: int) -> bool:
+    """Send one member's message to every configured owner. Returns True if it landed."""
+    if not OWNER_IDS:
+        await _send_plain(bot, chat_id, "Owner ka ID set nahi hai, isliye message nahi ja "
+                                       "saka. Thodi der baad try karo.")
+        return False
+    block = _contact_block(user, detail)
+    landed = 0
+    for oid in list(OWNER_IDS)[:3]:
+        try:
+            await bot.send_message(chat_id=oid, text=block, link_preview_options=_NO_PREVIEW)
+            landed += 1
+        except Exception as e:  # noqa: BLE001
+            log.warning("contact delivery to owner %s failed: %s", oid, str(e)[:120])
+    if landed:
+        log.info("contact: delivered a message from user %s to %d owner(s)", user.id, landed)
+        await _send_plain(bot, chat_id, "Pahunch gaya. Owner tak tumhara message ja chuka hai.")
+        return True
+    await _send_plain(bot, chat_id, "Owner tak nahi pahunch paya - unka chat band hai. "
+                                   "Thodi der baad try karo.")
+    return False
+
+
+async def _contact_capture(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str) -> bool:
+    """Is this message the detail for a /contact that is waiting? True if it was handled."""
+    user = u.effective_user
+    uid = getattr(user, "id", 0) or 0
+    row = _CONTACT_WAIT.get(uid) if uid else None
+    if not row:
+        return False
+    deadline, chat_id = row
+    if time.time() > deadline or u.effective_chat.id != chat_id:
+        _CONTACT_WAIT.pop(uid, None)
+        return False
+    body = (text or "").strip()
+    if not body:
+        return False
+    if body.lower().strip("/. ") in ("cancel", "stop", "chhodo", "rehne do"):
+        _CONTACT_WAIT.pop(uid, None)
+        await _send_plain(c.bot, chat_id, "Theek hai, cancel kar diya. Kuch nahi bheja.")
+        return True
+    _CONTACT_WAIT.pop(uid, None)
+    _CONTACT_LAST[uid] = time.time()
+    await _deliver_contact(c.bot, user, body, chat_id)
+    return True
+
+
+async def cmd_contact(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
+    """/contact - any member can send the owner one message, with their details attached."""
+    chat = u.effective_chat
+    user = u.effective_user
+    lang = _lang_for(u)
+    if chat.type != "private":
+        # The follow-up message is captured, so it must not be a group message.
+        await _send_plain(c.bot, chat.id,
+                          _msg(lang, en="Message me in private: send /contact there and I "
+                                        "will pass it to the owner.",
+                               hi="Mujhe private me message kariye: wahan /contact "
+                                  "bhejiye, main owner tak pahuncha dunga.",
+                               hinglish="Mujhe private me bhejo: wahan /contact likho, main "
+                                        "owner tak pahuncha dunga."))
+        return
+    uid = getattr(user, "id", 0) or 0
+    left = CONTACT_COOLDOWN - (time.time() - _CONTACT_LAST.get(uid, 0.0))
+    if _CONTACT_LAST.get(uid) and left > 0:
+        await _send_plain(c.bot, chat.id,
+                          "Abhi thodi der pehle hi owner ko message bheja hai. %.0f minute "
+                          "baad try karo." % (left / 60.0))
+        return
+    _CONTACT_WAIT[uid] = (time.time() + CONTACT_WAIT_S, chat.id)
+    await _send_plain(c.bot, chat.id, _msg(lang, en=_CONTACT_ASK["en"],
+                                           hi=_CONTACT_ASK["hi"],
+                                           hinglish=_CONTACT_ASK["hinglish"]))
 
 
 async def cmd_channels(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
@@ -13650,6 +13826,7 @@ def _build_app() -> Application:
     app.add_handler(CommandHandler("voicelist", cmd_voicelist))
     app.add_handler(CommandHandler("voicefind", cmd_voicefind))
     app.add_handler(CommandHandler("channels", cmd_channels))
+    app.add_handler(CommandHandler("contact", cmd_contact))
     app.add_handler(CommandHandler("nudge", cmd_nudge))
     app.add_handler(CommandHandler("myphoto", cmd_myphoto))
     app.add_handler(CommandHandler("logo", cmd_logo))

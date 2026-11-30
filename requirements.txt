@@ -1,5 +1,7 @@
 python-telegram-bot[rate-limiter]>=22.8,<28
-google-genai>=2.25
+# 3.x is fine: bot.py pins api_version=v1beta in the client, because 3.0.0 moved the
+# default to v1 and the Live API plus the -preview ids only exist on v1beta.
+google-genai>=2.25,<4
 httpx>=0.27
 python-dotenv>=1.0
 # Discord support. The code needs discord.py 2.x: app_commands / CommandTree, Intents and
