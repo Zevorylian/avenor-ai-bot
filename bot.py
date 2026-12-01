@@ -8185,7 +8185,7 @@ class _Progress:
                                                     link_preview_options=_NO_PREVIEW)
             self._sending = False
             if not self._cleared:
-                self._anim = asyncio.create_task(self._dots())
+                self._anim = asyncio.create_task(self._keep_typing())
             if self._cleared:
                 # The answer landed while this bubble was being created. Deleting it from
                 # here is the only way it does not stay in the chat forever - this exact
@@ -8198,23 +8198,25 @@ class _Progress:
             self._sending = False
             log.debug("progress bubble failed: %s", str(e)[:100])
 
-    async def _dots(self) -> None:
-        """Cycle Thinking / Thinking. / Thinking.. / Thinking... until the answer lands."""
-        for i in range(1, PROGRESS_MAX_TICKS):
+    async def _keep_typing(self) -> None:
+        """Keep Telegram's own three-dot typing animation alive while the turn runs.
+
+        Telegram expires the status after five seconds, so it is refreshed just under that.
+        The bubble text never changes, which is the point: the animation is the client's,
+        not forty edits of a string.
+        """
+        for _ in range(PROGRESS_MAX_TICKS):
             try:
-                await asyncio.sleep(PROGRESS_EDIT_EVERY)
+                await asyncio.sleep(PROGRESS_TYPING_EVERY)
             except asyncio.CancelledError:
                 return
-            if self._cleared or self._msg is None:
+            if self._cleared:
                 return
             try:
-                await self.bot.edit_message_text(
-                    chat_id=self.chat_id, message_id=self._msg.message_id,
-                    text="%s%s" % (self.text, PROGRESS_DOTS[i % len(PROGRESS_DOTS)]),
-                    link_preview_options=_NO_PREVIEW)
+                await self.bot.send_chat_action(chat_id=self.chat_id,
+                                                action=ChatAction.TYPING)
             except Exception as e:  # noqa: BLE001
-                # "message is not modified" is normal when two ticks land together.
-                log.debug("progress edit stopped: %s", str(e)[:90])
+                log.debug("progress typing keepalive stopped: %s", str(e)[:90])
                 return
 
     async def _delete_now(self) -> None:
@@ -8260,9 +8262,14 @@ class _Progress:
 # Four stage names, one word each. "Kaam chal raha hai" told the person nothing: it was the
 # same bubble for a lookup, a link read and a file build. These say which one is happening.
 PROGRESS_STAGES = ("Thinking", "Searching", "Reading", "Writing")
-PROGRESS_DOTS = ("", ".", "..", "...")
-PROGRESS_EDIT_EVERY = 1.3      # one edit per stage tick; Telegram allows ~1/sec per chat
-PROGRESS_MAX_TICKS = 45        # stop animating after a minute, the bubble is not a spinner
+# Telegram's three-dot animation is not text. `sendChatAction(typing)` is what draws the
+# animated dots the client shows, and Telegram clears the status after 5 seconds, so a bot
+# doing slow work has to refresh it. Growing a literal ". .. ..." in the message was the
+# wrong idea: it is not the animation anyone recognises, and it rewrites the message 40
+# times to say nothing new. The bubble now keeps one stage word and the typing action runs
+# underneath it.
+PROGRESS_TYPING_EVERY = 4.5    # under Telegram's 5-second expiry
+PROGRESS_MAX_TICKS = 40        # ~3 minutes of keepalive, then stop
 
 
 def _progress_stage(text: str) -> str:
@@ -10302,46 +10309,6 @@ async def _web_lookup(query: str, n: int, deep: bool, use_wiki: bool = True) -> 
     return body
 
 
-TAVILY_KEY = os.environ.get("TAVILY_API_KEY", "").strip()
-TAVILY_URL = "https://api.tavily.com/search"
-
-
-async def _tavily_search(query: str, n: int = 5) -> str:
-    """Hosted search that returns extracted page text.
-
-    Chosen over Brave (needs a credit card even for the monthly credit) and SearXNG (needs a
-    host, and upstream engines start returning CAPTCHAs within days) for a free-tier
-    deployment: 1,000 credits a month, no card, 100 requests a minute. The keyless sources
-    stay as the fallback, so an empty key or an exhausted quota changes nothing.
-    """
-    if not TAVILY_KEY or not query:
-        return ""
-    try:
-        r = await HTTP.post(TAVILY_URL, timeout=15, json={
-            "api_key": TAVILY_KEY,
-            "query": query[:380],
-            "max_results": max(1, min(10, n)),
-            "search_depth": "basic",
-            "include_answer": False,
-            "include_raw_content": False,
-        })
-        if r.status_code != 200:
-            log.warning("tavily HTTP %s", r.status_code)
-            return ""
-        data = r.json() or {}
-        lines = []
-        for it in (data.get("results") or [])[:n]:
-            title = (it.get("title") or "").strip()
-            url = (it.get("url") or "").strip()
-            body = " ".join((it.get("content") or "").split())[:420]
-            if title or body:
-                lines.append("- %s | %s\n  %s" % (title, url, body))
-        return "\n".join(lines)
-    except Exception as e:  # noqa: BLE001
-        log.warning("tavily failed: %s", str(e)[:120])
-        return ""
-
-
 async def free_web_search(query: str, n: int = 5, deep: bool = True) -> str:
     """Real-time lookup with NO API key, combining several keyless sources.
 
@@ -10352,9 +10319,6 @@ async def free_web_search(query: str, n: int = 5, deep: bool = True) -> str:
     """
     if not query:
         return ""
-    hosted = await _tavily_search(query, n)
-    if hosted:
-        return "WEB SEARCH (hosted)\n" + hosted
     q = _search_query(query) or query
     kind = _classify_query(q)
     # For a price question a search engine does better with a clean ENGLISH query
