@@ -3661,8 +3661,12 @@ _ACTION_LAST: dict = {}       # (chat_id, kind) -> epoch of the last allowed act
 _ACTION_DAY: dict = {}        # (chat_id, kind) -> (day_key, count)
 
 ALLOWED_FILE_EXT = {"md", "txt", "csv", "json", "py", "html", "xml", "yaml", "yml",
-                    "log", "ini", "cfg", "sql", "sh", "js", "css", "tsv", "pdf"}
-MAX_FILE_BYTES = int(os.environ.get("MAX_FILE_BYTES", str(2 * 1024 * 1024)) or str(2 * 1024 * 1024))
+                    "log", "ini", "cfg", "sql", "sh", "js", "css", "tsv", "pdf",
+                    "docx", "xlsx", "pptx"}
+# A generated file is capped here before it is uploaded. 2 MB truncated a long report or a
+# real spreadsheet silently; 20 MB is the practical ceiling for what the model can produce.
+MAX_FILE_BYTES = int(os.environ.get("MAX_FILE_BYTES", str(20 * 1024 * 1024))
+                     or str(20 * 1024 * 1024))
 
 
 def action_allowed(chat_id: int, kind: str) -> bool:
@@ -3815,6 +3819,99 @@ async def send_made_file(bot, chat_id: int, name: str, content: str) -> bool:
 
 
 
+def _office_bytes(name: str, content: str) -> bytes:
+    """Build a REAL .docx / .xlsx / .pptx from plain text, or b"" if the library is absent.
+
+    Text renamed to .docx is not a Word document: it will not open, and the person finds out
+    only after they download it. So the three formats are generated with their own writers.
+    Conventions the text must follow (the prompt says the same): a line starting with "# " is
+    a heading, a blank line starts a paragraph, and "a | b | c" rows are table cells.
+    """
+    ext = safe_filename(name).rsplit(".", 1)[-1].lower()
+    lines = [ln.rstrip() for ln in (content or "").splitlines()]
+    try:
+        if ext == "docx":
+            import docx  # noqa: PLC0415
+            doc = docx.Document()
+            for ln in lines:
+                s = ln.strip()
+                if not s:
+                    doc.add_paragraph("")
+                elif s.startswith("### "):
+                    doc.add_heading(s[4:].strip(), level=3)
+                elif s.startswith("## "):
+                    doc.add_heading(s[3:].strip(), level=2)
+                elif s.startswith("# "):
+                    doc.add_heading(s[2:].strip(), level=1)
+                elif s.startswith(("- ", "* ")):
+                    doc.add_paragraph(s[2:].strip(), style="List Bullet")
+                else:
+                    doc.add_paragraph(s)
+            buf = io.BytesIO()
+            doc.save(buf)
+            return buf.getvalue()
+
+        if ext == "xlsx":
+            import openpyxl  # noqa: PLC0415
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            # A spreadsheet holds rows, not prose: only pipe rows become rows. Heading
+            # lines were landing in column A, which turned the sheet into a text dump.
+            rows = [ln for ln in lines if "|" in ln and ln.strip()]
+            if not rows:
+                rows = [ln for ln in lines
+                        if ln.strip() and not ln.strip().startswith("#")]
+            for ln in rows:
+                cells = [c.strip().lstrip("#").strip() for c in ln.split("|")]
+                ws.append(cells)
+            for col in ws.columns:
+                width = max((len(str(c.value or "")) for c in col), default=8)
+                ws.column_dimensions[col[0].column_letter].width = min(48, max(10, width + 2))
+            buf = io.BytesIO()
+            wb.save(buf)
+            return buf.getvalue()
+
+        if ext == "pptx":
+            from pptx import Presentation  # noqa: PLC0415
+            from pptx.util import Pt  # noqa: PLC0415
+            prs = Presentation()
+            title_slide = prs.slides.add_slide(prs.slide_layouts[0])
+            blocks, cur = [], None
+            for ln in lines:
+                s = ln.strip()
+                if s.startswith("# ") or s.startswith("## "):
+                    cur = [s.lstrip("#").strip(), []]
+                    blocks.append(cur)
+                elif s:
+                    if cur is None:
+                        cur = ["", []]
+                        blocks.append(cur)
+                    cur[1].append(s)
+            if not blocks:
+                blocks = [["Avenor", []]]
+            title_slide.shapes.title.text = blocks[0][0] or "Avenor"
+            # The first block IS the title slide; repeating it as slide two looked like a bug.
+            for title, body in blocks[1:]:
+                slide = prs.slides.add_slide(prs.slide_layouts[1])
+                slide.shapes.title.text = (title or "Avenor")[:120]
+                tf = slide.placeholders[1].text_frame
+                tf.text = (body[0] if body else "")
+                for line in body[1:]:
+                    p = tf.add_paragraph()
+                    p.text = line
+                    p.font.size = Pt(18)
+            buf = io.BytesIO()
+            prs.save(buf)
+            return buf.getvalue()
+    except ImportError as e:
+        log.warning("office writer missing for %s: %s", ext, e)
+        return b""
+    except Exception as e:  # noqa: BLE001
+        log.warning("office build failed for %s: %s", name, str(e)[:150])
+        return b""
+    return b""
+
+
 async def _file_bytes(name: str, content: str) -> bytes:
     """The exact bytes send_made_file would upload, without the network call."""
     body = (content or "").strip()
@@ -3829,8 +3926,15 @@ async def _file_bytes(name: str, content: str) -> bytes:
             body = body[:cut + 1] + "\n" + tag + body[cut + 1:].lstrip()
         else:
             body = tag + body
-    if safe_filename(name).lower().endswith(".pdf"):
+    low = safe_filename(name).lower()
+    if low.endswith(".pdf"):
         return _text_to_pdf(body, safe_filename(name))
+    if low.endswith((".docx", ".xlsx", ".pptx")):
+        made = _office_bytes(safe_filename(name), body)
+        if made:
+            return made
+        log.warning("could not build %s - the office writer is unavailable", name)
+        return b""
     return body.strip().encode("utf-8")[:MAX_FILE_BYTES]
 
 
@@ -5207,6 +5311,8 @@ def _boot_report() -> dict:
         "channel_last_error": _CH_LAST_ERR,
         "pending_deletes": (len(MEM.due_deletes(now=0)) if MEM is not None
                             and hasattr(MEM, "due_deletes") else 0),
+        "memory_mirror": (MEM.mirror_health() if MEM is not None
+                          and hasattr(MEM, "mirror_health") else {}),
         "uptime_s": int(time.time() - _BOOT_AT),
         "last_error": _LAST_BOOT_ERROR,
         "features": _feature_report(),
@@ -8049,12 +8155,18 @@ class _Progress:
     def __init__(self, bot, chat_id: int, text: str, delay: float = 2.5):
         self.bot = bot
         self.chat_id = chat_id
-        self.text = text
+        self.text = text            # the stage name, e.g. "Thinking"
         self.delay = delay
         self._task = None
+        self._anim = None           # the dot animation
         self._msg = None
         self._sending = False       # a send is in flight right now
         self._cleared = False       # the answer already landed
+
+    def set_stage(self, stage: str) -> None:
+        """Move to another stage name; the animation picks it up on its next tick."""
+        if stage in PROGRESS_STAGES:
+            self.text = stage
 
     async def arm(self) -> None:
         if not self.text:
@@ -8072,6 +8184,8 @@ class _Progress:
             self._msg = await self.bot.send_message(chat_id=self.chat_id, text=self.text,
                                                     link_preview_options=_NO_PREVIEW)
             self._sending = False
+            if not self._cleared:
+                self._anim = asyncio.create_task(self._dots())
             if self._cleared:
                 # The answer landed while this bubble was being created. Deleting it from
                 # here is the only way it does not stay in the chat forever - this exact
@@ -8083,6 +8197,25 @@ class _Progress:
         except Exception as e:  # noqa: BLE001
             self._sending = False
             log.debug("progress bubble failed: %s", str(e)[:100])
+
+    async def _dots(self) -> None:
+        """Cycle Thinking / Thinking. / Thinking.. / Thinking... until the answer lands."""
+        for i in range(1, PROGRESS_MAX_TICKS):
+            try:
+                await asyncio.sleep(PROGRESS_EDIT_EVERY)
+            except asyncio.CancelledError:
+                return
+            if self._cleared or self._msg is None:
+                return
+            try:
+                await self.bot.edit_message_text(
+                    chat_id=self.chat_id, message_id=self._msg.message_id,
+                    text="%s%s" % (self.text, PROGRESS_DOTS[i % len(PROGRESS_DOTS)]),
+                    link_preview_options=_NO_PREVIEW)
+            except Exception as e:  # noqa: BLE001
+                # "message is not modified" is normal when two ticks land together.
+                log.debug("progress edit stopped: %s", str(e)[:90])
+                return
 
     async def _delete_now(self) -> None:
         if self._msg is None:
@@ -8097,6 +8230,13 @@ class _Progress:
     async def finish(self) -> None:
         """Remove the bubble. Safe to call whether or not it ever appeared."""
         self._cleared = True
+        _a = self._anim
+        if _a is not None and not _a.done():
+            _a.cancel()
+            try:
+                await _a
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
         _t = self._task
         if _t is not None and not _t.done():
             if self._msg is None and not self._sending:
@@ -8117,19 +8257,29 @@ class _Progress:
         await self._delete_now()
 
 
+# Four stage names, one word each. "Kaam chal raha hai" told the person nothing: it was the
+# same bubble for a lookup, a link read and a file build. These say which one is happening.
+PROGRESS_STAGES = ("Thinking", "Searching", "Reading", "Writing")
+PROGRESS_DOTS = ("", ".", "..", "...")
+PROGRESS_EDIT_EVERY = 1.3      # one edit per stage tick; Telegram allows ~1/sec per chat
+PROGRESS_MAX_TICKS = 45        # stop animating after a minute, the bubble is not a spinner
+
+
+def _progress_stage(text: str) -> str:
+    """Which stage this turn is in, from the message alone. Pure."""
+    t = text or ""
+    if _file_requested(t):
+        return "Writing"
+    if _URL_MSG_RE.search(t):
+        return "Reading"
+    if _needs_live(t):
+        return "Searching"
+    return "Thinking"
+
+
 def _progress_text(lang: str, text: str) -> str:
-    """What the bubble says - chosen from what the turn is about to do."""
-    if _file_requested(text or ""):
-        return _msg(lang, en="⏳ Making your file…", hi="⏳ फ़ाइल बन रही है…",
-                    hinglish="⏳ File ban rahi hai…")
-    if _URL_MSG_RE.search(text or ""):
-        return _msg(lang, en="⏳ Reading that link…", hi="⏳ वह link पढ़ा जा रहा है…",
-                    hinglish="⏳ Wo link padh raha hoon…")
-    if _needs_live(text or ""):
-        return _msg(lang, en="⏳ Looking that up…", hi="⏳ देखा जा रहा है…",
-                    hinglish="⏳ Dekh raha hoon…")
-    return _msg(lang, en="⏳ Working on it…", hi="⏳ काम चल रहा है…",
-                hinglish="⏳ Kaam chal raha hai…")
+    """The first frame of the bubble: the stage name and no dots yet."""
+    return _progress_stage(text)
 
 
 class _Fetched:
@@ -10152,6 +10302,46 @@ async def _web_lookup(query: str, n: int, deep: bool, use_wiki: bool = True) -> 
     return body
 
 
+TAVILY_KEY = os.environ.get("TAVILY_API_KEY", "").strip()
+TAVILY_URL = "https://api.tavily.com/search"
+
+
+async def _tavily_search(query: str, n: int = 5) -> str:
+    """Hosted search that returns extracted page text.
+
+    Chosen over Brave (needs a credit card even for the monthly credit) and SearXNG (needs a
+    host, and upstream engines start returning CAPTCHAs within days) for a free-tier
+    deployment: 1,000 credits a month, no card, 100 requests a minute. The keyless sources
+    stay as the fallback, so an empty key or an exhausted quota changes nothing.
+    """
+    if not TAVILY_KEY or not query:
+        return ""
+    try:
+        r = await HTTP.post(TAVILY_URL, timeout=15, json={
+            "api_key": TAVILY_KEY,
+            "query": query[:380],
+            "max_results": max(1, min(10, n)),
+            "search_depth": "basic",
+            "include_answer": False,
+            "include_raw_content": False,
+        })
+        if r.status_code != 200:
+            log.warning("tavily HTTP %s", r.status_code)
+            return ""
+        data = r.json() or {}
+        lines = []
+        for it in (data.get("results") or [])[:n]:
+            title = (it.get("title") or "").strip()
+            url = (it.get("url") or "").strip()
+            body = " ".join((it.get("content") or "").split())[:420]
+            if title or body:
+                lines.append("- %s | %s\n  %s" % (title, url, body))
+        return "\n".join(lines)
+    except Exception as e:  # noqa: BLE001
+        log.warning("tavily failed: %s", str(e)[:120])
+        return ""
+
+
 async def free_web_search(query: str, n: int = 5, deep: bool = True) -> str:
     """Real-time lookup with NO API key, combining several keyless sources.
 
@@ -10162,6 +10352,9 @@ async def free_web_search(query: str, n: int = 5, deep: bool = True) -> str:
     """
     if not query:
         return ""
+    hosted = await _tavily_search(query, n)
+    if hosted:
+        return "WEB SEARCH (hosted)\n" + hosted
     q = _search_query(query) or query
     kind = _classify_query(q)
     # For a price question a search engine does better with a clean ENGLISH query
@@ -12601,7 +12794,12 @@ _SELF_IMPROVE_AUTO = _SELF_IMPROVE_ENV == ""
 GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
 GITHUB_REPO = os.environ.get("GITHUB_REPO",
                              "Zevorylian/avenor-ai-telegram-bot").strip()
-GITHUB_BRANCH = os.environ.get("GITHUB_BRANCH", "main").strip() or "main"
+# A proposal is approved by the owner, but "approved" must not mean "live". Committing to the
+# deployed branch with autoDeploy on made one click equal a production release, which is what
+# the independent audit called critical. The default is a branch; main is an explicit opt-in.
+GITHUB_BRANCH = os.environ.get("GITHUB_BRANCH", "self-improve").strip() or "self-improve"
+SELF_IMPROVE_ALLOW_MAIN = (os.environ.get("SELF_IMPROVE_ALLOW_MAIN", "false").strip().lower()
+                           in ("1", "true", "yes", "on"))
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,60}/[A-Za-z0-9_.\-]{1,80}$")
 if GITHUB_REPO and not _REPO_RE.match(GITHUB_REPO):
     log.warning("GITHUB_REPO=%r is not owner/name - the commit path is disabled", GITHUB_REPO)
@@ -12622,11 +12820,61 @@ if _SELF_IMPROVE_AUTO:
                  "present - owner approval is still required for every change)")
 _IMP_FAILS = 0                 # circuit breaker: 3 bad commits and it stops for this run
 # Only these files may ever be touched. No .env, no secrets, no config of the host.
-IMPROVE_FILES = ("bot.py", "memory.py", "README.md", ".env.example")
+# The files /improve may touch. channels.py and packs.py were added because the two things
+# most likely to be wrong now live there - the channel pipeline and the system prompt.
+IMPROVE_FILES = ("bot.py", "channels.py", "packs.py", "memory.py", "README.md", ".env.example")
 IMPROVE_MAX_LINES = int(os.environ.get("IMPROVE_MAX_LINES", "120") or "120")
 # Anything that can reach outside the process is refused, even inside an approved hunk.
 _IMPROVE_DENY = ("subprocess", "os.system", "os.popen", "eval(", "exec(", "__import__(",
                  "shutil.rmtree", "rm -rf", "socket.", "urllib.request", "requests.get(")
+# Names that turn a patch into an escape: read a secret, run a process, rewrite the guard.
+_AST_DENY_CALLS = {"eval", "exec", "compile", "__import__", "globals", "locals", "breakpoint"}
+_AST_DENY_ATTRS = {"system", "popen", "Popen", "environ", "rmtree", "fork", "execv",
+                   "execve", "spawn", "spawnl", "spawnv"}
+_AST_DENY_IMPORTS = {"subprocess", "socket", "ctypes", "pty", "importlib", "pickle",
+                     "marshal", "shutil"}
+_AST_DENY_TEXT = ("def is_owner", "def _is_admin", "OWNER_IDS = {", "OWNER_IDS=")
+
+
+def _ast_problem(new: str) -> str:
+    """A structural check on the NEW hunk. '' means it looks acceptable.
+
+    The substring denylist missed `os.environ`, `open(` and `getattr` completely, which is
+    how a patch could read the bot token. This parses the hunk instead of grepping it, and
+    falls back to the substring list when the hunk is not parseable on its own.
+    """
+    src = (new or "").strip()
+    if not src:
+        return ""
+    for banned in _AST_DENY_TEXT:
+        if banned in src:
+            return "the new text rewrites the owner check - refused"
+    tree = None
+    for wrapped in (False, True):
+        try:
+            body = src if not wrapped else (
+                "def _hunk():\n" + "\n".join("    " + ln for ln in src.splitlines()))
+            tree = ast.parse(body)
+            break
+        except SyntaxError:
+            continue
+    if tree is None:
+        return ""                      # not parseable alone: the substring list still runs
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            name = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
+            if name in _AST_DENY_CALLS:
+                return "the new text calls %s() - refused" % name
+        elif isinstance(node, ast.Attribute) and node.attr in _AST_DENY_ATTRS:
+            return "the new text uses .%s - refused" % node.attr
+        elif isinstance(node, ast.Import):
+            for a in node.names:
+                if (a.name or "").split(".")[0] in _AST_DENY_IMPORTS:
+                    return "the new text imports %s - refused" % a.name
+        elif isinstance(node, ast.ImportFrom):
+            if (node.module or "").split(".")[0] in _AST_DENY_IMPORTS:
+                return "the new text imports from %s - refused" % node.module
+    return ""
 _LESSONS_FILE = os.path.join(_HERE, "avenor_lessons.jsonl")
 _LESSONS_MAX = 400
 _PROPOSALS: dict = {}          # id -> {file, old, new, why, topic, ts}
@@ -12756,6 +13004,9 @@ def _safe_hunk(name: str, old: str, new: str) -> str:
     for bad in _IMPROVE_DENY:
         if bad in low:
             return f"the new text contains '{bad}' - refused"
+    structural = _ast_problem(new)
+    if structural:
+        return structural
     if re.search(r"AIza[0-9A-Za-z_\-]{20,}|gsk_[0-9A-Za-z]{20,}|\d{8,10}:[A-Za-z0-9_\-]{30,}",
                  new):
         return "the new text looks like it contains a secret"
@@ -12892,21 +13143,41 @@ async def _make_proposal(chat_id: int, topic: str) -> tuple:
                        "• /improve youtube  — YouTube lookups\n\n"
                        "A function or constant name works far better than a sentence.")
     evidence = "\n".join(f"- [{r.get('kind')}] {r.get('detail')}" for r in lessons) or "- (none)"
-    target = "bot.py"
+    py_files = [f for f in IMPROVE_FILES
+                if f.endswith(".py") and os.path.isfile(os.path.join(_HERE, f))]
+    if not py_files:
+        return False, "no source file on the allowlist exists here"
+    # The file named in the topic wins; otherwise the biggest one, which is bot.py.
+    target = py_files[0]
+    for f in py_files:
+        if f.split(".")[0].lower() in (topic or "").lower():
+            target = f
+            break
+    else:
+        target = max(py_files, key=lambda f: os.path.getsize(os.path.join(_HERE, f)))
     try:
         src = open(os.path.join(_HERE, target), encoding="utf-8").read()
     except Exception as e:  # noqa: BLE001
         return False, f"could not read {target}: {e}"
+    maps = []
+    for f in py_files:
+        try:
+            body = open(os.path.join(_HERE, f), encoding="utf-8").read()
+        except Exception:  # noqa: BLE001
+            continue
+        maps.append("--- %s ---\n%s" % (f, _symbol_map(body, topic)))
+    symbol_block = "\n".join(maps)
     # Give the model the region around whatever it is asked to fix, not 10k lines.
     ask = await ask_gemini(
         chat_id,
         "Propose ONE small, surgical code change to this Telegram bot.\n"
         f"Topic: {topic or 'the most recent failures'}\n\n"
         f"Recent recorded failures:\n{evidence}\n\n"
-        "Top-level symbols in this file (line: name) - pick your target from here:\n"
-        f"{_symbol_map(src, topic)}\n\n"
+        "Files you may change: " + ", ".join(IMPROVE_FILES) + "\n"
+        "Top-level symbols in each (line: name) - pick your target from here:\n"
+        f"{symbol_block}\n\n"
         "Reply in EXACTLY this format and nothing else:\n"
-        "FILE: bot.py\n"
+        "FILE: <one of the files listed above>\n"
         "WHY: <one line>\n"
         "OLD:\n<<<\n<exact lines copied from the file, 1-40 lines>\n>>>\n"
         "NEW:\n<<<\n<the replacement lines>\n>>>\n\n"
@@ -12984,6 +13255,10 @@ async def _apply_proposal(pid: str) -> tuple:
                       "and nothing was committed.")
 
     # 3) commit - only ever to GITHUB_REPO, only ever to a file on the allowlist
+    if GITHUB_BRANCH in ("main", "master") and not SELF_IMPROVE_ALLOW_MAIN:
+        return False, ("Refused: GITHUB_BRANCH is %s, the deployed branch. Set "
+                       "SELF_IMPROVE_ALLOW_MAIN=true if you really mean to commit straight to "
+                       "production, or point GITHUB_BRANCH at a branch." % GITHUB_BRANCH)
     token = await _github_token()
     if not token:
         with open(path, "w", encoding="utf-8") as f:
@@ -12995,7 +13270,7 @@ async def _apply_proposal(pid: str) -> tuple:
         if not GITHUB_REPO:
             return False, "No GITHUB_REPO configured - nothing was committed."
         api = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{name}"
-        if f"/repos/{GITHUB_REPO}/contents/" not in api or name not in IMPROVE_FILES:
+        if name not in IMPROVE_FILES:
             return False, "Refused: the target is not the configured repo + allowlist."
         hdrs = {"Authorization": f"Bearer {token}",
                 "Accept": "application/vnd.github+json",
@@ -13492,7 +13767,7 @@ async def _channels_redistribute(bot, post) -> None:
         feed_text, club_text = CH.parse_rewrite(raw)
     except Exception as e:  # noqa: BLE001
         log.warning("channel rewrite failed: %s", str(e)[:120])
-    problem = CH.quality_problem(feed_text) if feed_text else "no rewrite came back"
+    problem = CH.quality_problem(feed_text, source) if feed_text else "no rewrite came back"
     if problem:
         # A generic notice is worse than the caption it replaced, and the owner reported
         # exactly that. Publish the cleaned source plus the one certain line instead, and say

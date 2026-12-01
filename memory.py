@@ -50,6 +50,99 @@ MAX_REMINDERS = int(os.environ.get("MEMORY_MAX_REMINDERS", "50") or "50")
 # returned. RLock makes the re-entry legal; it is the same mutual exclusion for everyone
 # else.
 _LOCK = threading.RLock()
+
+# ---- durable mirror (Supabase / any Postgres) -----------------------------------------
+# The hosting disk is ephemeral: a redeploy comes back with an empty store, which is why
+# memory and reminders vanished. One row in Postgres is the cheapest possible fix and it is
+# deliberately shaped for a free tier:
+#   * ONE row, the whole JSON blob. No schema to migrate, no join, no per-user query.
+#   * ONE read at boot, and only when the local file is missing or empty.
+#   * Writes are debounced to REMOTE_EVERY seconds, so a busy hour is still ~60 writes.
+#   * Every failure is swallowed and logged: a database that is down must never stop the bot
+#     from answering, and the local file stays the working copy.
+DB_URL = (os.environ.get("SUPABASE_DB_URL") or os.environ.get("DATABASE_URL") or "").strip()
+REMOTE_EVERY = float(os.environ.get("MEMORY_REMOTE_EVERY", "60") or "60")
+REMOTE_TABLE = "avenor_state"
+_REMOTE_LAST = 0.0
+_REMOTE_BUSY = False
+_REMOTE_OK: list = [None]          # [True/False/None] - what /status reports
+
+
+def _pg():
+    """A short-lived Postgres connection, or None. Never raises."""
+    if not DB_URL:
+        return None
+    try:
+        import psycopg  # noqa: PLC0415
+    except Exception:  # noqa: BLE001
+        try:
+            import psycopg2 as psycopg  # noqa: PLC0415
+        except Exception as e:  # noqa: BLE001
+            _log.warning("memory mirror: no postgres driver (%s)", str(e)[:80])
+            return None
+    try:
+        return psycopg.connect(DB_URL, connect_timeout=8)
+    except Exception as e:  # noqa: BLE001
+        _log.warning("memory mirror: cannot connect (%s)", str(e)[:120])
+        _REMOTE_OK[0] = False
+        return None
+
+
+def _remote_read():
+    """The whole store from Postgres, or None. Used only when the local file is empty."""
+    conn = _pg()
+    if conn is None:
+        return None
+    try:
+        with conn, conn.cursor() as cur:
+            cur.execute("select data from %s where id = 1" % REMOTE_TABLE)
+            row = cur.fetchone()
+        _REMOTE_OK[0] = True
+        if not row or row[0] is None:
+            return None
+        return row[0] if isinstance(row[0], dict) else json.loads(row[0])
+    except Exception as e:  # noqa: BLE001
+        _log.warning("memory mirror: read failed (%s)", str(e)[:120])
+        _REMOTE_OK[0] = False
+        return None
+    finally:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _remote_write(payload: str) -> bool:
+    """Upsert the single state row. Best effort, and never inside the store lock."""
+    conn = _pg()
+    if conn is None:
+        return False
+    try:
+        with conn, conn.cursor() as cur:
+            cur.execute(
+                "create table if not exists %s (id int primary key, data jsonb not null, "
+                "updated_at timestamptz not null default now())" % REMOTE_TABLE)
+            cur.execute(
+                "insert into %s (id, data) values (1, %%s::jsonb) "
+                "on conflict (id) do update set data = excluded.data, "
+                "updated_at = now()" % REMOTE_TABLE, (payload,))
+        _REMOTE_OK[0] = True
+        return True
+    except Exception as e:  # noqa: BLE001
+        _log.warning("memory mirror: write failed (%s)", str(e)[:120])
+        _REMOTE_OK[0] = False
+        return False
+    finally:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def mirror_health() -> dict:
+    """What /status shows about the mirror. No secret, no connection string."""
+    return {"enabled": bool(DB_URL), "table": REMOTE_TABLE,
+            "every_s": REMOTE_EVERY, "last_ok": _REMOTE_OK[0]}
 # The store carries an explicit schema version so a future shape change is a migration
 # step rather than a code change. v0 = every file written before this field existed.
 SCHEMA_VERSION = 1
@@ -122,6 +215,19 @@ def _load_unlocked() -> None:
             save(force=True)          # write it out under the new name right away
         _LOADED = True                # ONLY after a successful load
     except FileNotFoundError:
+        # A redeploy on an ephemeral disk lands here. Before accepting an empty store, try
+        # the durable mirror once.
+        remote = _remote_read()
+        if isinstance(remote, dict) and remote.get("users"):
+            _DATA["users"] = remote.get("users", {}) or {}
+            _DATA["chats"] = remote.get("chats", {}) or {}
+            _DATA["reminders"] = remote.get("reminders", {}) or {}
+            _DATA["signals"] = remote.get("signals", {}) or {}
+            _DATA["deletes"] = remote.get("deletes", {}) or {}
+            _DATA["seq"] = int(remote.get("seq", 0) or 0)
+            _DATA["version"] = int(remote.get("version", 0) or SCHEMA_VERSION)
+            save(force=True)
+            _log.info("memory mirror: restored the store from %s", REMOTE_TABLE)
         _LOADED = True                # no file yet = a brand new store, not a failure
     except json.JSONDecodeError as e:
         # A corrupt file used to vanish silently - the user just lost all memory with no
@@ -181,9 +287,39 @@ def _flush() -> None:
             os.replace(tmp, MEMORY_FILE)
             _DIRTY = False
             _LAST_SAVE = time.time()
+            payload = json.dumps(_DATA, ensure_ascii=False)
     except Exception as e:  # noqa: BLE001
         # Never let a memory write crash the bot, but do not swallow it silently either.
         logging.getLogger("avenor").warning("memory save failed: %s", e)
+        return
+    _mirror_push(payload)
+
+
+def _mirror_push(payload: str) -> None:
+    """Send the store to Postgres, debounced and off the caller's thread.
+
+    Runs after the lock is released, so a slow database can never hold up a reply.
+    """
+    global _REMOTE_LAST, _REMOTE_BUSY
+    if not DB_URL or not payload:
+        return
+    now = time.time()
+    if _REMOTE_BUSY or (now - _REMOTE_LAST) < REMOTE_EVERY:
+        return
+    _REMOTE_BUSY = True
+    _REMOTE_LAST = now
+
+    def _run():
+        global _REMOTE_BUSY
+        try:
+            _remote_write(payload)
+        finally:
+            _REMOTE_BUSY = False
+
+    try:
+        threading.Thread(target=_run, daemon=True, name="mem-mirror").start()
+    except Exception:  # noqa: BLE001
+        _REMOTE_BUSY = False
 
 
 def flush() -> None:

@@ -21,3 +21,11 @@ imageio-ffmpeg>=0.4.9
 # Syntax-checks generated .yaml files before they are sent. Without it that check is
 # silently skipped, so the same commit behaves differently on two hosts.
 pyyaml>=6
+# Real .docx / .xlsx / .pptx output. Without these the bot refuses the format instead
+# of shipping text with a Word suffix that will not open.
+python-docx>=1.1,<2
+openpyxl>=3.1,<4
+python-pptx>=0.6.23,<2
+# Durable memory mirror on Postgres (Supabase). Optional: with no SUPABASE_DB_URL the
+# bot runs on the local JSON file exactly as before.
+psycopg[binary]>=3.1,<4

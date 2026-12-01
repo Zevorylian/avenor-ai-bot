@@ -393,7 +393,24 @@ def strip_boilerplate(text: str) -> str:
     return "\n".join(keep).strip()
 
 
-def quality_problem(text: str) -> str:
+_WORD_RE = re.compile(r"[A-Za-z\u0900-\u097F][A-Za-z0-9\u0900-\u097F._+-]{4,}")
+_STOP = {
+    "about", "after", "again", "their", "there", "these", "those", "which", "while",
+    "where", "would", "could", "should", "every", "other", "under", "still", "being",
+    "version", "android", "windows", "download", "release", "update", "available",
+}
+
+
+def distinctive_words(text: str) -> set:
+    """The words that carry a concrete fact. Pure.
+
+    Used to tell a rewrite that says something from one that says nothing: a notice that
+    reuses none of the source's real words is generic, however well formed it looks.
+    """
+    return {w.lower() for w in _WORD_RE.findall(text or "") if w.lower() not in _STOP}
+
+
+def quality_problem(text: str, source: str = "") -> str:
     """Why this rewritten post is not good enough to publish. '' means it is fine.
 
     A gate, not an opinion: the owner's complaint was that Feed notices read generic, and a
@@ -408,6 +425,12 @@ def quality_problem(text: str) -> str:
         return "hype words instead of facts"
     if t.count("\n") == 0 and len(t) > 320:
         return "one long unbroken line"
+    if source:
+        want = distinctive_words(source)
+        if len(want) >= 4 and len(want & distinctive_words(t)) < 2:
+            # Well formed, but it carries none of the source's facts - the definition of
+            # a generic post, and the reason the owner saw one twice.
+            return "reuses none of the source's concrete facts"
     return ""
 
 
