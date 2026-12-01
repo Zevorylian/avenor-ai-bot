@@ -276,8 +276,8 @@ def nudge_text() -> str:
     would be reading a landing page, not a release channel. This is the version a person
     who ships software would actually write.
     """
-    return ("Har build aur release sabse pehle yahin aata hai.\n"
-            "Sawaal aur feedback Club me, sirf release updates Feed me.")
+    return ("Every build and release lands here first.\n"
+            "Questions and feedback in Club; release updates only, in Feed.")
 
 
 _MEMBER_STATES = ("member", "administrator", "creator", "restricted")

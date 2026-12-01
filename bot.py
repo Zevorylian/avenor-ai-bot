@@ -2297,13 +2297,110 @@ async def _gutenberg_html(query: str) -> list:
         return []
 
 
+# ---- Internet Archive: the second public-domain library ------------------------------
+# Project Gutenberg carries about 75,000 titles. archive.org carries millions, including
+# Indian-language books Gutenberg never had - "Godan" by Munshi Premchand is there and the
+# bot used to answer "that book is not free". Both are keyless, and the query is restricted
+# to the `gutenberg` and `opensource` collections so it can never wander into the
+# lending-library scans that are only borrowable.
+IA_SEARCH = "https://archive.org/advancedsearch.php"
+IA_META = "https://archive.org/metadata/%s"
+IA_FILE = "https://archive.org/download/%s/%s"
+
+
+def _ia_best_file(files) -> tuple:
+    """(txt_url_mime, name) of the most readable file in one item. Pure.
+
+    Chosen from the item's own metadata, never guessed from a filename pattern: a Gutenberg
+    mirror calls its text `pg84.txt`, a scanned book calls it `<title>_djvu.txt`.
+    """
+    best, best_rank = "", 9
+    for f in files or []:
+        name = (f.get("name") or "")
+        fmt = (f.get("format") or "").lower()
+        low = name.lower()
+        if not name or low.endswith("_meta.txt") or low.endswith("_files.xml"):
+            continue
+        if low.endswith("_djvu.txt"):
+            rank = 0
+        elif fmt == "text" and low.endswith(".txt"):
+            rank = 1
+        elif low.endswith(".epub"):
+            rank = 2
+        elif low.endswith(".pdf"):
+            rank = 3
+        else:
+            continue
+        if rank < best_rank:
+            best, best_rank = name, rank
+    return best, best_rank
+
+
+async def _ia_search(query: str, n: int = 3) -> list:
+    """Public-domain texts on archive.org, shaped exactly like a Gutendex row."""
+    q = re.sub(r'["\\]', " ", (query or "").strip())[:80]
+    if not q:
+        return []
+    hits = []
+    for collection in ("gutenberg", "opensource"):
+        try:
+            r = await HTTP.get(IA_SEARCH, timeout=20, params={
+                "q": 'title:(%s) AND mediatype:texts AND collection:(%s)' % (q, collection),
+                "fl[]": ["identifier", "title", "creator", "year"],
+                "rows": max(1, min(6, n)), "page": 1, "output": "json"})
+            if r.status_code != 200:
+                log.info("archive.org search HTTP %s", r.status_code)
+                continue
+            hits = ((r.json() or {}).get("response") or {}).get("docs") or []
+        except Exception as e:  # noqa: BLE001
+            log.info("archive.org search failed (%s): %s", collection, str(e)[:100])
+            continue
+        if hits:
+            break
+    out = []
+    for d in hits[:2]:                       # two metadata calls is enough, and cheap
+        ident = (d.get("identifier") or "").strip()
+        if not ident:
+            continue
+        try:
+            mr = await HTTP.get(IA_META % ident, timeout=20)
+            files = (mr.json() or {}).get("files") or [] if mr.status_code == 200 else []
+        except Exception as e:  # noqa: BLE001
+            log.info("archive.org metadata failed for %s: %s", ident, str(e)[:80])
+            continue
+        name, rank = _ia_best_file(files)
+        if not name:
+            continue
+        url = IA_FILE % (ident, urllib.parse.quote(name))
+        mime = ("application/epub+zip" if rank == 2 else
+                "text/plain; charset=utf-8")
+        creator = d.get("creator")
+        if isinstance(creator, list):
+            creator = creator[0] if creator else ""
+        out.append({
+            "id": 0,
+            "title": str(d.get("title") or ident).strip(),
+            "authors": [{"name": str(creator or "").strip()}] if creator else [],
+            "formats": {mime: url},
+            "ia": ident,
+            "page": "https://archive.org/details/" + ident,
+        })
+    if out:
+        log.info("archive.org: %d result(s) for %r", len(out), q[:40])
+    return out
+
+
 async def _book_search(query: str, lang: str = "") -> list:
-    """Catalogue search with a fallback: Gutendex first, gutenberg.org second."""
+    """Catalogue search, three keyless paths: Gutendex, gutenberg.org, archive.org."""
     rows = await _gutendex(query, lang)
     if rows:
         return rows
     log.info("gutendex empty for %r - trying gutenberg.org search", query[:40])
-    return await _gutenberg_html(query)
+    rows = await _gutenberg_html(query)
+    if rows:
+        return rows
+    log.info("gutenberg.org empty for %r - trying archive.org", query[:40])
+    return await _ia_search(query)
 
 
 async def _gutendex(query: str, lang: str = "") -> list:
@@ -5469,9 +5566,11 @@ WELCOME = ("👋 *Welcome!* I'm Avenor.\n\n"
            "Tap a button below, or just *type anything and send* - I'll answer using AI.\n"
            "You can also send me a *photo*, a *voice note*, or a *PDF*.")
 def _about_text() -> str:
+    # The repository link used to be printed here. The owner does not want the source
+    # published from inside the bot, so it is gone - the licence still travels with the code.
     return ("🤖 *About*\n\nI'm *Avenor* - an AI assistant created by Deepak Danodia.\n"
-            f"Source: https://github.com/Zevorylian/avenor-ai-telegram-bot (MIT)\n"
-            f"Bot: @{_handle()} - menu buttons *+* AI answers, both. Running 24/7.")
+            f"Bot: @{_handle()} - menu buttons *+* AI answers, both. Running 24/7.\n"
+            "Type /privacy to see exactly what I store.")
 HELP = ("❓ *Help*\n\n"
         "You do not need commands. Just type:\n"
         "• a question - answered with a live web lookup when it matters\n"
@@ -5488,9 +5587,9 @@ HELP = ("❓ *Help*\n\n"
         "/forget - delete everything I stored about you\n"
         "/id - your Telegram ID\n"
         "/help - this message\n\n"
-        "Everything else (voice, image, research, feed, papers, define, holiday, rules, "
-        "stats) is behind /menu or plain words - the long command list was a maze, so it "
-        "is gone.")
+        "Everything else - /voice, /id, /skills, /channels, image, research, feed, papers, "
+        "define, holiday, rules, stats - is one tap inside /menu, or just a plain sentence. "
+        "The long command list was a maze, so it is not in the menu any more.")
 # TEN commands, not thirty-five.
 #
 # Telegram's own guidelines say bots "overuse this input method" and that a command list
@@ -5498,19 +5597,20 @@ HELP = ("❓ *Help*\n\n"
 # commands to one /menu reported that support questions changed from "where is the
 # setting" to real questions. Every handler below still works if someone types it - the
 # published list is the supported path, /menu is the discoverable one.
+# Eight, in the order a person meets them. The published list is a discovery surface, not a
+# manifest: Telegram's own guidelines say bots "overuse" this input method, and the widely
+# reported ceiling is five to twelve before people scroll past the menu without tapping
+# anything. So the menu carries the handful used most, and /help carries the long tail.
+# Every other handler still answers if typed - it is just not advertised.
 PUBLIC_COMMANDS = [
-    ("start", "Start the bot"),
+    ("start", "Open the bot"),
     ("menu", "Everything, as buttons"),
-    ("help", "How to use me (no commands needed)"),
-    ("privacy", "What I store + your data switches"),
+    ("help", "How to use me - no commands needed"),
     ("memory", "What I remember about you"),
     ("reminders", "Your reminders"),
+    ("contact", "Message the owner"),
+    ("privacy", "What I store, and your data switches"),
     ("forget", "Delete everything I stored about you"),
-    ("voice", "Voice replies on / off"),
-    ("id", "Your Telegram ID"),
-    ("skills", "What I can do, with examples"),
-    ("channels", "Club, Lab and Feed - the links"),
-    ("contact", "Send the owner a message"),
 ]
 OWNER_COMMANDS = [
     ("improve", "Propose a change to my own code (owner)"),
@@ -8205,11 +8305,10 @@ class _Progress:
         The bubble text never changes, which is the point: the animation is the client's,
         not forty edits of a string.
         """
+        # Send FIRST, then sleep. Telegram clears a bot's typing status the moment one of
+        # its messages arrives, so the bubble's own send wiped it - and waiting 4.5 seconds
+        # before the first refresh left a visible gap with no dots at all.
         for _ in range(PROGRESS_MAX_TICKS):
-            try:
-                await asyncio.sleep(PROGRESS_TYPING_EVERY)
-            except asyncio.CancelledError:
-                return
             if self._cleared:
                 return
             try:
@@ -8217,6 +8316,10 @@ class _Progress:
                                                 action=ChatAction.TYPING)
             except Exception as e:  # noqa: BLE001
                 log.debug("progress typing keepalive stopped: %s", str(e)[:90])
+                return
+            try:
+                await asyncio.sleep(PROGRESS_TYPING_EVERY)
+            except asyncio.CancelledError:
                 return
 
     async def _delete_now(self) -> None:
@@ -8268,7 +8371,7 @@ PROGRESS_STAGES = ("Thinking", "Searching", "Reading", "Writing")
 # wrong idea: it is not the animation anyone recognises, and it rewrites the message 40
 # times to say nothing new. The bubble now keeps one stage word and the typing action runs
 # underneath it.
-PROGRESS_TYPING_EVERY = 4.5    # under Telegram's 5-second expiry
+PROGRESS_TYPING_EVERY = 4.0    # comfortably under Telegram's 5-second expiry
 PROGRESS_MAX_TICKS = 40        # ~3 minutes of keepalive, then stop
 
 
@@ -13809,9 +13912,10 @@ async def _channel_nudge_once(bot, quiet: bool = False, ttl: float = None,
     msg = await _channels_send(bot, target, CH.nudge_text(), CH.nudge_buttons())
     if msg is None:
         if not quiet:
-            await _dm_owner(bot, "Lab me nudge post nahi hua (%s).\nError: %s\n\n"
-                                 "Sabse aam wajah: bot us channel ka administrator nahi hai, "
-                                 "ya 'Post messages' right nahi hai. /diag aur /nudge dekho."
+            await _dm_owner(bot, "The Lab nudge could not be posted (%s).\nError: %s\n\n"
+                                 "The usual cause: the bot is not an administrator of that "
+                                 "channel, or it lacks the 'Post messages' right. Check /diag "
+                                 "and /nudge."
                             % (target, _CH_LAST_ERR or "unknown"), key="lab-nudge")
         return None
     _nudge_mark(target)
@@ -13877,19 +13981,19 @@ async def cmd_nudge(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
         await _send_plain(c.bot, u.effective_chat.id, "That command is owner-only.")
         return
     target = _channels_target(CH.LAB)
-    await _send_plain(c.bot, u.effective_chat.id, "Lab (%s) me nudge post kar raha hoon…" % target)
+    await _send_plain(c.bot, u.effective_chat.id, "Posting the nudge in Lab (%s)…" % target)
     msg = await _channel_nudge_once(c.bot, quiet=True, min_gap=0)
     if msg is None:
         await _send_plain(c.bot, u.effective_chat.id,
-                          "Post FAIL ho gaya.\n\nChat: %s\nError: %s\n\n"
-                          "Sabse aam wajah: bot us channel ka administrator nahi hai, ya "
-                          "'Post messages' right nahi hai. Telegram me channel → "
-                          "Administrators me bot ko add karke 'Post messages' on karo."
+                          "The post FAILED.\n\nChat: %s\nError: %s\n\n"
+                          "The usual cause: the bot is not an administrator of that channel, "
+                          "or it lacks the 'Post messages' right. In Telegram open the "
+                          "channel -> Administrators -> add the bot -> enable Post messages."
                           % (target, _CH_LAST_ERR or "unknown"))
         return
     await _send_plain(c.bot, u.effective_chat.id,
-                      "Ho gaya. Lab me message chala gaya, %.0f minute baad khud delete ho "
-                      "jayega." % (CH.NUDGE_TTL / 60.0))
+                      "Done. The message is live in Lab and will delete itself in %.0f "
+                      "minutes." % (CH.NUDGE_TTL / 60.0))
 
 
 # ---- /contact: a member's message reaches the owner, with the fields the owner asked for --
@@ -13926,8 +14030,8 @@ def _contact_block(user, detail: str) -> str:
 async def _deliver_contact(bot, user, detail: str, chat_id: int) -> bool:
     """Send one member's message to every configured owner. Returns True if it landed."""
     if not OWNER_IDS:
-        await _send_plain(bot, chat_id, "Owner ka ID set nahi hai, isliye message nahi ja "
-                                       "saka. Thodi der baad try karo.")
+        await _send_plain(bot, chat_id, "No owner ID is configured, so the message could not "
+                                       "be delivered. Try again later.")
         return False
     block = _contact_block(user, detail)
     landed = 0
@@ -13939,10 +14043,10 @@ async def _deliver_contact(bot, user, detail: str, chat_id: int) -> bool:
             log.warning("contact delivery to owner %s failed: %s", oid, str(e)[:120])
     if landed:
         log.info("contact: delivered a message from user %s to %d owner(s)", user.id, landed)
-        await _send_plain(bot, chat_id, "Pahunch gaya. Owner tak tumhara message ja chuka hai.")
+        await _send_plain(bot, chat_id, "Sent. Your message has reached the owner.")
         return True
-    await _send_plain(bot, chat_id, "Owner tak nahi pahunch paya - unka chat band hai. "
-                                   "Thodi der baad try karo.")
+    await _send_plain(bot, chat_id, "Could not reach the owner - their chat is closed. "
+                                   "Try again later.")
     return False
 
 
@@ -13962,7 +14066,7 @@ async def _contact_capture(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str) -
         return False
     if body.lower().strip("/. ") in ("cancel", "stop", "chhodo", "rehne do"):
         _CONTACT_WAIT.pop(uid, None)
-        await _send_plain(c.bot, chat_id, "Theek hai, cancel kar diya. Kuch nahi bheja.")
+        await _send_plain(c.bot, chat_id, "Cancelled. Nothing was sent.")
         return True
     _CONTACT_WAIT.pop(uid, None)
     _CONTACT_LAST[uid] = time.time()
@@ -13989,8 +14093,8 @@ async def cmd_contact(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
     left = CONTACT_COOLDOWN - (time.time() - _CONTACT_LAST.get(uid, 0.0))
     if _CONTACT_LAST.get(uid) and left > 0:
         await _send_plain(c.bot, chat.id,
-                          "Abhi thodi der pehle hi owner ko message bheja hai. %.0f minute "
-                          "baad try karo." % (left / 60.0))
+                          "You messaged the owner a short while ago. Try again in %.0f "
+                          "minutes." % (left / 60.0))
         return
     _CONTACT_WAIT[uid] = (time.time() + CONTACT_WAIT_S, chat.id)
     await _send_plain(c.bot, chat.id, _msg(lang, en=_CONTACT_ASK["en"],
