@@ -526,12 +526,12 @@ HINGLISH_HINTS = {
     "hai", "hain", "hoga", "hogi", "kya", "kyu", "kyun", "kaise", "kaisa", "kaisi",
     "nahi", "nahin", "haan", "kitna", "kitne", "chahiye", "bhej", "bhejo", "karo",
     "karna", "karne", "bhai", "yaar", "thik",    "theek", "achha", "acha", "kal", "aaj", "ho", "hun", "hu", "raha", "rahe", "kro", "krdo",
-    "dost", "bhaiya", "kaisa", "kaisi", "suno", "dekho", "bolo", "batao", "wala", "wali",
+    "dost", "bhaiya", "suno", "dekho", "bolo", "batao", "wala", "wali",
     "abhi", "phir", "paisa", "mera", "meri", "mujhe", "tum", "tumhe", "aap", "aapko",
-    "hum", "hume", "bahut", "bohot", "chalo", "jaldi", "samjho", "batao", "bata",
+    "hum", "hume", "bahut", "bohot", "chalo", "jaldi", "samjho", "bata",
     "apna", "apni", "main", "wo", "ye", "yeh", "de", "le", "kar", "ka", "ki", "ke",
     "se", "par", "to", "bhi", "matlab", "bas", "ab", "kuch", "sab", "log", "naam",
-    "kaam", "dena", "raha", "rahi", "gaya", "gayi", "jaye", "hota", "hoti", "isliye",
+    "kaam", "dena", "rahi", "gaya", "gayi", "jaye", "hota", "hoti", "isliye",
     "dikhta", "sakta", "sakti", "kaun", "kahan", "kab", "bana", "banaya",
 
     "banao",
@@ -2248,9 +2248,9 @@ _BOOK_WANT_RE = re.compile(
     r"padhne\s+ke\s+liye|read(?:ing)?\s+(?:a|the|this)\s+book)\b", re.I)
 _BOOK_STOP = {"book", "books", "kitaab", "kitab", "novel", "ebook", "e-book", "pdf", "epub",
               "mujhe", "muje", "mera", "meri", "chahiye", "chaiye", "do", "de", "bhejo",
-              "bhej", "kar", "karo", "dedo", "de", "please", "plz", "ka", "ki", "ke", "the",
+              "bhej", "kar", "karo", "dedo", "please", "plz", "ka", "ki", "ke", "the",
               "a", "an", "of", "for", "me", "my", "want", "need", "send", "download", "file",
-              "ka", "kuch", "koi", "any", "this", "that"}
+              "kuch", "koi", "any", "this", "that"}
 _BOOK_CACHE: dict = {}
 _BOOK_TTL = 6 * 3600
 
@@ -4508,7 +4508,7 @@ _SPEC_STOP = {"the", "and", "for", "with", "that", "this", "from", "into", "shou
               # file can honour the item perfectly and still not contain the word.
               "exact", "exactly", "clone", "interface", "feature", "features", "single",
               "format", "design", "modern", "professional", "clean", "simple", "look",
-              "feel", "full", "complete", "fully", "same", "based", "style", "similar",
+              "feel", "full", "complete", "fully", "based", "style", "similar",
               "responsive", "user", "friendly", "good", "best", "nice", "whole", "entire"}
 
 
@@ -5410,6 +5410,7 @@ def _boot_report() -> dict:
         "welcome_chats": sorted(WELCOME_CHATS),
         "channels": _CHANNEL_HEALTH,
         "channel_last_error": _CH_LAST_ERR,
+        "progress_draft": dict(_DRAFT_STATE),
         "pending_deletes": (len(MEM.due_deletes(now=0)) if MEM is not None
                             and hasattr(MEM, "due_deletes") else 0),
         "memory_mirror": (MEM.mirror_health() if MEM is not None
@@ -8256,7 +8257,7 @@ class _Progress:
     and removes it again before the real answer lands - so the chat never keeps it.
     """
 
-    def __init__(self, bot, chat_id: int, text: str, delay: float = 2.5):
+    def __init__(self, bot, chat_id: int, text: str, delay: float = 1.2):
         self.bot = bot
         self.chat_id = chat_id
         # Non-zero and stable for one answer: the same id animates in place, a new id makes
@@ -8266,7 +8267,8 @@ class _Progress:
         self.text = text            # the stage name, e.g. "Thinking"
         self.delay = delay
         self._task = None
-        self._anim = None           # the dot animation
+        self._anim = None           # the typing-status keepalive
+        self._anim2 = None          # the draft frames, when the chat accepts them
         self._msg = None
         self._sending = False       # a send is in flight right now
         self._cleared = False       # the answer already landed
@@ -8290,14 +8292,23 @@ class _Progress:
         """
         if self._draft_ok is False:
             return False
+        # An EMPTY text is the documented way to get Telegram's own animated "Thinking..."
+        # placeholder. Sending the same non-empty string over and over changes nothing, so
+        # there is nothing for the client to animate - which is exactly why the bubble
+        # looked like a static word.
+        frame = "" if (text or "") == "Thinking" else (text or "")
         res = await _bot_api("sendMessageDraft", {
-            "chat_id": self.chat_id, "draft_id": self.draft_id, "text": text or ""})
+            "chat_id": self.chat_id, "draft_id": self.draft_id, "text": frame})
         if res.get("ok"):
             self._draft_ok = True
+            _DRAFT_STATE["ok"] = True
             return True
+        why = str(res.get("description") or res.get("error") or "no response")[:120]
+        _DRAFT_STATE["ok"] = False
+        _DRAFT_STATE["reason"] = why
         if self._draft_ok is None:
-            log.info("sendMessageDraft unavailable here (%s) - using the message bubble",
-                     str(res.get("description") or "")[:80])
+            log.warning("sendMessageDraft refused (%s) - falling back to the typing indicator",
+                        why)
         self._draft_ok = False
         return False
 
@@ -8307,10 +8318,15 @@ class _Progress:
         except asyncio.CancelledError:
             raise                        # cancelled while still sleeping: nothing was sent
         try:
+            # Start the typing status FIRST and unconditionally. It is the client's own
+            # animation, so it works even when the draft does not - one of the two always
+            # shows something moving.
+            if not self._cleared:
+                self._anim = asyncio.create_task(self._keep_typing())
             if await self._draft(self.text):
                 self._msg = None         # a draft is ephemeral; nothing to delete later
                 if not self._cleared:
-                    self._anim = asyncio.create_task(self._keep_draft())
+                    self._anim2 = asyncio.create_task(self._keep_draft())
                 return
         except Exception as e:  # noqa: BLE001
             log.debug("draft path failed (%s) - using the bubble", str(e)[:80])
@@ -8383,13 +8399,13 @@ class _Progress:
     async def finish(self) -> None:
         """Remove the bubble. Safe to call whether or not it ever appeared."""
         self._cleared = True
-        _a = self._anim
-        if _a is not None and not _a.done():
-            _a.cancel()
-            try:
-                await _a
-            except (asyncio.CancelledError, Exception):  # noqa: BLE001
-                pass
+        for _a in (self._anim, self._anim2):
+            if _a is not None and not _a.done():
+                _a.cancel()
+                try:
+                    await _a
+                except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                    pass
         _t = self._task
         if _t is not None and not _t.done():
             if self._msg is None and not self._sending:
@@ -8412,6 +8428,10 @@ class _Progress:
 
 BOT_API = "https://api.telegram.org/bot%s/%s"
 DRAFT_EVERY = 1.0          # drafts share a 20-calls-per-5-seconds budget with sendChatAction
+# Why the last draft frame was refused, verbatim. "The dots do not show" is unanswerable
+# without this: a method the API does not know and a chat that cannot take drafts look
+# identical from the outside.
+_DRAFT_STATE: dict = {"ok": None, "reason": ""}
 
 
 async def _bot_api(method: str, payload: dict, timeout: float = 10.0) -> dict:
