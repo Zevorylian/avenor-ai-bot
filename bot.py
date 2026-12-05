@@ -2102,13 +2102,34 @@ def _to_groq_messages(contents) -> list:
     return msgs
 
 
-async def ask_groq(system: str, messages: list) -> str:
+def _groq_effort(model: str, want: str) -> str:
+    """reasoning_effort this Groq model accepts, or '' to send nothing. Pure.
+
+    Measured against Groq's docs (5 Dec 2026): gpt-oss-20b/120b accept low|medium|high ONLY -
+    sending "default", "none" or "minimal" is a 400. qwen3.8-27b accepts none|low|medium|high.
+    Other models reject the field entirely.
+    """
+    m = (model or "").lower()
+    w = (want or "").strip().lower()
+    if not w:
+        return ""
+    if "gpt-oss" in m:
+        return w if w in ("low", "medium", "high") else ("low" if w == "minimal" else "high")
+    if "qwen3" in m:
+        return w if w in ("none", "low", "medium", "high") else "medium"
+    return ""
+
+
+async def ask_groq(system: str, messages: list, effort: str = "") -> str:
     """Try each Groq model in turn (llama-3.3-70b / llama-3.1-8b were retired Aug 2026)."""
     headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
     last = ""
     for model in GROQ_MODELS:
         payload = {"model": model,
                    "messages": [{"role": "system", "content": system}] + messages}
+        _lvl = _groq_effort(model, effort)
+        if _lvl:
+            payload["reasoning_effort"] = _lvl
         try:
             r = await HTTP.post(GROQ_URL, headers=headers, json=payload)
             if r.status_code == 200:
@@ -4797,9 +4818,92 @@ def _user_parts(prompt_text: str, image=None, audio=None, doc=None):
     return parts
 
 
+# ---- thinking levels, per model (verified 5 Dec 2026) -----------------------------------
+# Not every Gemini model accepts every level, and an unsupported one is a 400, not a
+# downgrade: gemini-3.8-flash rejects MINIMAL outright. The old code sent whatever the effort
+# asked for, so one "fast" turn that reached 3.8-flash got a 400, and the retry path then
+# switched thinking OFF for EVERY model for the rest of the process.
+#   gemini-3.8 / 3.7-flash   low, medium, high          (no minimal)
+#   gemini-3.6 / 3.5-flash   minimal, low, medium, high
+#   gemini-3.5/3.1-flash-lite minimal, low, medium, high
+#   gemini-3-flash-preview   minimal, low, medium, high
+#   gemini-3.1-pro-preview   low, medium, high
+#   gemini-2.5-*             low, medium, high          (never with thinking_level on 2.5-)
+#   gemma-*                  no thinking_level at all
+_MODEL_LEVELS = {
+    "gemini-3.8-flash": ("low", "medium", "high"),
+    "gemini-3.7-flash": ("low", "medium", "high"),
+    "gemini-3.6-flash": ("minimal", "low", "medium", "high"),
+    "gemini-3.5-flash": ("minimal", "low", "medium", "high"),
+    "gemini-3.5-flash-lite": ("minimal", "low", "medium", "high"),
+    "gemini-3.1-flash-lite": ("minimal", "low", "medium", "high"),
+    "gemini-3-flash-preview": ("minimal", "low", "medium", "high"),
+    "gemini-3.1-pro-preview": ("low", "medium", "high"),
+    "gemini-3-pro-preview": ("low", "high"),
+    "gemini-2.5-flash": ("low", "medium", "high"),
+    "gemini-2.5-flash-lite": ("low", "medium", "high"),
+    "gemini-2.5-pro": ("low", "medium", "high"),
+}
+_LEVEL_ORDER = ("minimal", "low", "medium", "high", "xhigh")
+# A model that rejected thinking once. Per MODEL, not global: one bad level must never turn
+# thinking off for the whole chain.
+_NO_THINKING: set = set()
+
+
+_FAMILY_LEVELS = (
+    ("gemini-4-", ("low", "medium", "high", "xhigh")),
+    ("gemini-3.", ("minimal", "low", "medium", "high")),
+    ("gemini-3-", ("minimal", "low", "medium", "high")),
+    ("gemini-2.5", ("low", "medium", "high")),
+)
+
+
+def _levels_for(model: str) -> tuple:
+    """The thinking levels this model accepts. () = do not send thinking_config at all.
+
+    A model id that is not in the table but belongs to a known family gets that family's
+    levels, so a model released after this build still thinks; anything unrecognised gets
+    none, because a wrong level is a hard 400.
+    """
+    m = (model or "").strip()
+    if not m or "gemma" in m.lower():
+        return ()
+    if m in _MODEL_LEVELS:
+        return _MODEL_LEVELS[m]
+    for prefix, levels in _FAMILY_LEVELS:
+        if m.startswith(prefix):
+            return levels
+    return ()
+
+
+def _level_for(model: str, want: str) -> str:
+    """Clamp a wanted level to one this model accepts. '' = send no thinking config.
+
+    Nearest-first: the exact level, else the next one UP (never silently less thinking than
+    asked for), else the highest the model has.
+    """
+    levels = _levels_for(model)
+    if not levels:
+        return ""
+    w = (want or "").strip().lower()
+    if not w:
+        return levels[0] if "minimal" in levels else "low"
+    if w in levels:
+        return w
+    try:
+        idx = _LEVEL_ORDER.index(w)
+    except ValueError:
+        return levels[-1]
+    for lv in _LEVEL_ORDER[idx:]:
+        if lv in levels:
+            return lv
+    return levels[-1]
+
+
 def _thinking_allowed(model: str) -> bool:
-    return (_THINKING_OK and bool(THINKING_LEVEL or THINKING_BUDGET >= 0)
-            and "gemma" not in (model or "").lower())
+    m = (model or "").lower()
+    return (bool(THINKING_LEVEL or THINKING_BUDGET >= 0)
+            and "gemma" not in m and model not in _NO_THINKING)
 
 
 def _is_gemma(model: str) -> bool:
@@ -4836,9 +4940,10 @@ def _gen_config(sys_instr: str, model: str = "", thinking: bool = True,
         try:
             chosen = (level or THINKING_LEVEL or "").strip().lower()
             chosen = _LEVEL_IN_USE.get(chosen, chosen)
+            chosen = _level_for(model, chosen)      # per-model: 3.8-flash has no "minimal"
             if chosen:
                 kw["thinking_config"] = types.ThinkingConfig(thinking_level=chosen)
-            elif THINKING_BUDGET >= 0:
+            elif THINKING_BUDGET >= 0 and not _levels_for(model):
                 kw["thinking_config"] = types.ThinkingConfig(thinking_budget=THINKING_BUDGET)
         except Exception as e:  # noqa: BLE001
             log.debug("thinking config not built (%s)", e)
@@ -5112,7 +5217,6 @@ async def _gemini_pass(contents, sys_instr, budget: float = 0.0, effort: str = "
     the long wait and the eventual 'busy' reply. A timeout also no longer triggers the
     pointless same-model retry-without-thinking, which doubled the wait per hung model.
     """
-    global _THINKING_OK
     last = ""
     quota_hits = 0
     level = EFFORT_THINKING.get(effort, "") or THINKING_LEVEL
@@ -5186,7 +5290,7 @@ async def _gemini_pass(contents, sys_instr, budget: float = 0.0, effort: str = "
                             _LEVEL_IN_USE[level] = nxt
                             log.warning("thinking level %r rejected - using %r from now on",
                                         level or "(default)", nxt or "off")
-                    _THINKING_OK = False   # retry the SAME model without thinking
+                    _NO_THINKING.add(model)   # THIS model only - not the whole chain
                     continue
                 _mark_fail(model, last)
                 # A 404 means this model id does not exist for this project - remember it so we
@@ -5361,14 +5465,14 @@ async def ask_gemini_stream(chat_id, prompt_text: str, context: str,
             return acc
         return None
     except Exception as e:  # noqa: BLE001
-        global _THINKING_OK
         _err = str(e).lower()
-        # Any config/argument rejection is treated as "thinking is not supported here", so
-        # we stop paying for a second failed attempt on every single reply.
+        # A config/argument rejection means thinking is not accepted by THIS model. It used
+        # to flip a global flag, which turned thinking off for every model in the chain
+        # because one id rejected one level.
         if "thinking" in _err or "invalid_argument" in _err or "400" in _err:
-            if _THINKING_OK:
-                log.warning("stream: thinking_config rejected - disabling it")
-            _THINKING_OK = False
+            if smodel and smodel not in _NO_THINKING:
+                log.warning("stream: %s rejected thinking_config - no thinking for it", smodel)
+                _NO_THINKING.add(smodel)
         if smodel:
             _mark_fail(smodel, str(e))
         log.warning("streaming failed (%s) -> normal path", str(e)[:150])
@@ -13600,6 +13704,13 @@ def _lesson(kind: str, detail: str, chat_id: int = 0) -> None:
         if os.path.getsize(_LESSONS_FILE) > 300_000:      # keep the file small
             lines = open(_LESSONS_FILE, encoding="utf-8").read().splitlines()[-_LESSONS_MAX:]
             open(_LESSONS_FILE, "w", encoding="utf-8").write("\n".join(lines) + "\n")
+        # The file is on the ephemeral disk, so a redeploy wipes it - and the scheduled
+        # self-improvement then has nothing to work on. The COUNTS survive in the memory
+        # store (which is mirrored to Postgres); the detail stays in the file.
+        if MEM is not None:
+            kinds = dict(MEM.get_state("lesson_kinds", {}) or {})
+            kinds[row["kind"]] = int(kinds.get(row["kind"], 0) or 0) + 1
+            MEM.set_state("lesson_kinds", kinds)
     except Exception as e:  # noqa: BLE001
         log.debug("lesson not recorded: %s", str(e)[:80])
 
@@ -13960,46 +14071,165 @@ async def _apply_proposal(pid: str) -> tuple:
 # A hunk only reaches the owner if the proposer's syntax gates pass AND both reviewers
 # approve. Every reviewer is one bounded call; a silent model is a REJECT, never a pass.
 # ---------------------------------------------------------------------------------------
-def _improve_models() -> list:
-    """(proposer, critic, verifier) - three DIFFERENT ids where the config allows it."""
-    chain = [m for m in (GEMINI_MODELS or []) if m]
-    proposer = chain[0] if chain else ""
-    critic = ""
-    verifier = ""
-    if GROQ_API_KEY and GROQ_MODELS:
-        critic = "groq:" + GROQ_MODELS[0]
-    if len(chain) > 1:
-        critic = critic or chain[1]
-    if len(chain) > 2:
-        verifier = chain[2]
-    elif len(chain) > 1:
-        verifier = chain[-1]
-    return proposer, critic or proposer, verifier or proposer
+# ---------------------------------------------------------------------------------------
+# WHO does WHAT. One model proposing a change is how a plausible-looking patch with a quiet
+# bug gets in; five models doing the same job is five times the quota for the same blind
+# spot. So each role is a different JOB, with a different model and a different thinking
+# level, chosen from what the models actually support (see _MODEL_LEVELS):
+#
+#   PLANNER    high    strongest model        what exactly should change, and what could break
+#   EXECUTOR   high    chain walk             writes the one hunk (via _make_proposal)
+#   CRITIC     medium  a DIFFERENT family     "does this break anything?" - must name the line
+#   SPECIALIST low     a cheap fast model     one narrow risk class the planner flagged
+#   VERIFIER   medium  a third model          "does this actually do the goal?"
+#   DECISION   -       CODE, not a model      gates + every mandatory vote
+#
+# The last line matters: an LLM judge shares blind spots with the model it judges (arXiv
+# 2610.11464), so the deterministic gates - allowlist, exact-match OLD, line cap, AST deny
+# list, ast.parse, py_compile - run first and cannot be voted away.
+# ---------------------------------------------------------------------------------------
+_IMPROVE_ROLES = {
+    "planner":    {"level": "high",
+                   "prefer": ("gemini-3.8-flash", "gemini-3.6-flash", "gemini-3-flash-preview",
+                              "gemini-3.1-pro-preview")},
+    "critic":     {"level": "medium",
+                   "prefer": ("gemini-3.6-flash", "gemini-3.8-flash", "gemini-3.5-flash")},
+    "specialist": {"level": "low",
+                   "prefer": ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemma-4-31b-it")},
+    "verifier":   {"level": "medium",
+                   "prefer": ("gemini-3.6-flash", "gemini-3.8-flash", "gemini-3.1-flash-lite")},
+}
+# 3 to 5 chances per model, per the owner's rule. Below 3 a transient 429 kills the role;
+# above 5 one flaky model eats the whole run.
+IMPROVE_TRIES = max(3, min(5, int(os.environ.get("SELF_IMPROVE_TRIES", "4") or "4")))
+# One lock per role: two models are NEVER working the same role at the same time. A model
+# that times out is cancelled and its partial answer thrown away before the next one starts,
+# because handing a half-finished job to a second model is how you get two half-answers.
+_ROLE_LOCKS: dict = {}
+
+
+def _role_lock(role: str) -> asyncio.Lock:
+    lk = _ROLE_LOCKS.get(role)
+    if lk is None:
+        lk = asyncio.Lock()
+        _ROLE_LOCKS[role] = lk
+    return lk
+
+
+def _role_models(role: str) -> list:
+    """Models to try for a role, best first.
+
+    The split is deliberate, not alphabetical:
+      * PLANNER and the executor need the strongest REASONER, so the best chain model leads.
+      * The CRITIC must come from a DIFFERENT family - a second Gemini shares the first one's
+        blind spots, which is the whole failure the panel exists to catch. Groq leads it when
+        a key is set.
+      * The VERIFIER stays on Gemini (a third, independent id) with Groq behind it.
+      * The SPECIALIST is a narrow, cheap check: Flash-Lite first, and Gemma is acceptable
+        only here, as a last resort.
+    """
+    want = list(_IMPROVE_ROLES.get(role, {}).get("prefer") or ())
+    chain = [m for m in (GEMINI_MODELS or []) if m and "tts" not in m and "image" not in m]
+    strong = [m for m in chain if "gemma" not in m]
+    groq = ["groq:" + GROQ_MODELS[0]] if (GROQ_API_KEY and GROQ_MODELS) else []
+    if role == "planner":
+        order = [m for m in want if m in chain] + strong + [m for m in chain if m not in want]
+    elif role == "critic":
+        order = groq + [m for m in want if m in strong] + strong
+    elif role == "verifier":
+        order = [m for m in want if m in strong] + groq + strong
+    else:                                   # specialist
+        order = [m for m in want if m in chain] + strong + [m for m in chain if "gemma" in m]
+    out = [m for i, m in enumerate(order) if m and m not in order[:i]]
+    return out[:3]
+
+
+def _is_transient(err: str) -> bool:
+    """Worth another attempt on the SAME model? A 400/404 is not - it will fail again."""
+    e = (err or "").lower()
+    if any(k in e for k in ("400", "invalid", "not found", "404", "permission", "api key")):
+        return False
+    return any(k in e for k in ("429", "rate", "quota", "500", "502", "503", "504",
+                                "timeout", "timed out", "deadline", "unavailable",
+                                "overload", "connection", "reset"))
 
 
 async def _ask_one_model(model: str, sys_instr: str, prompt: str,
-                         timeout: float = 0) -> str:
-    """One call to ONE named model. '' on any failure - a reviewer must never crash a run."""
+                         timeout: float = 0, level: str = "") -> tuple:
+    """One call to ONE named model -> (text, error). Never raises."""
     if not model:
-        return ""
+        return "", "no model"
     timeout = timeout or IMPROVE_AGENT_TIMEOUT
     try:
         if model.startswith("groq:"):
             return await asyncio.wait_for(
-                ask_groq(sys_instr, [{"role": "user", "content": prompt}]), timeout=timeout)
+                ask_groq(sys_instr, [{"role": "user", "content": prompt}], effort=level),
+                timeout=timeout), ""
         if client is None:
-            return ""
+            return "", "no client"
         resp = await asyncio.wait_for(
             client.aio.models.generate_content(
                 model=model,
                 contents=[types.Content(role="user",
                                         parts=[types.Part.from_text(text=prompt)])],
-                config=_gen_config(sys_instr, model, True, "low", 1024)),
+                config=_gen_config(sys_instr, model, True, level or "low", 1024)),
             timeout=timeout)
-        return (resp.text or "").strip()
+        txt = (resp.text or "").strip()
+        return txt, ("" if txt else "empty reply")
+    except asyncio.TimeoutError:
+        return "", "timeout"
     except Exception as e:  # noqa: BLE001
-        log.info("improve agent %s did not answer: %s", model, str(e)[:120])
-        return ""
+        return "", str(e)[:200]
+
+
+async def _ask_role(role: str, sys_instr: str, prompt: str, deadline: float) -> tuple:
+    """(text, model_used, attempts). Tries each model in order, IMPROVE_TRIES times each.
+
+    One model at a time, inside a per-role lock. A model that keeps failing is left behind
+    only after its attempts are spent - and only then does the next one start.
+    """
+    level = _IMPROVE_ROLES.get(role, {}).get("level", "medium")
+    models = _role_models(role)
+    if not models:
+        return "", "", 0
+    attempts_total = 0
+    async with _role_lock(role):
+        for model in models:
+            for attempt in range(1, IMPROVE_TRIES + 1):
+                left = deadline - time.monotonic()
+                if left <= 8:
+                    log.info("improve %s: out of time after %s attempt(s)", role, attempts_total)
+                    return "", "", attempts_total
+                attempts_total += 1
+                txt, err = await _ask_one_model(model, sys_instr, prompt,
+                                                timeout=min(IMPROVE_AGENT_TIMEOUT, left - 5),
+                                                level=level)
+                if txt:
+                    log.info("improve %s: %s answered (attempt %s/%s)",
+                             role, model, attempt, IMPROVE_TRIES)
+                    return txt, model, attempts_total
+                log.info("improve %s: %s attempt %s/%s failed (%s)",
+                         role, model, attempt, IMPROVE_TRIES, (err or "")[:80])
+                if not _is_transient(err):
+                    break                      # 400/404: another try on THIS model is waste
+                await asyncio.sleep(min(2.0 * attempt, 8.0))
+            log.info("improve %s: giving up on %s, next model", role, model)
+    return "", "", attempts_total
+
+
+def _improve_plan(topic: str, text: str) -> dict:
+    """Parse the planner's reply into {goal, file, risk}. Tolerant of extra prose. Pure."""
+    out = {"goal": "", "file": "", "risk": ""}
+    for line in (text or "").splitlines():
+        low = line.strip().lower()
+        for key, label in (("goal", "goal:"), ("file", "file:"), ("risk", "risk:")):
+            if low.startswith(label):
+                out[key] = line.split(":", 1)[1].strip()[:300]
+    if not out["goal"]:
+        out["goal"] = topic
+    if out["file"] and out["file"] not in IMPROVE_FILES:
+        out["file"] = ""
+    return out
 
 
 def _vote(text: str) -> tuple:
@@ -14022,63 +14252,113 @@ def _vote(text: str) -> tuple:
     return False, t[:200]
 
 
-async def _improve_review(role: str, model: str, prop: dict, topic: str) -> tuple:
-    """One reviewer's verdict on a parked proposal."""
+async def _improve_review(role: str, prop: dict, goal: str, risk: str,
+                          deadline: float) -> tuple:
+    """One reviewer's verdict: (approved, why, model, attempts)."""
+    old_txt = (prop.get("old") or "")[:2000]
+    new_txt = (prop.get("new") or "")[:2000]
+    body = (f"Goal: {goal or '(recorded failures)'}\n"
+            f"The author says this change does: {prop.get('why')}\n"
+            f"File: {prop.get('file')}\n\n"
+            "OLD:\n<<<\n" + old_txt + "\n>>>\n\nNEW:\n<<<\n" + new_txt + "\n>>>\n\n")
     if role == "critic":
-        sys_instr = ("You review ONE code change to a Python Telegram bot. You do not rewrite "
-                     "it. You answer with a single line: APPROVE, or REJECT: <the exact line or symbol that "
-                     "breaks and why>.")
-        prompt = (f"The change was made for this goal: {topic or '(recorded failures)'}\n\n"
-                  f"File: {prop.get('file')}\nWhy (from the author): {prop.get('why')}\n\n"
-                  "OLD:\n<<<\n" + prop.get("old", "")[:2000] + "\n>>>\n\n"
-                  "NEW:\n<<<\n" + prop.get("new", "")[:2000] + "\n>>>\n\n"
-                  "REJECT if it: breaks the syntax or control flow around it, changes behaviour "
-                  "nobody asked for, removes a check or a guard, hides an error, weakens a test, "
-                  "touches secrets/files/network, or could crash on empty/None input. Otherwise "
-                  "APPROVE. One line only.")
+        sys_instr = ("You review ONE code change to a Python Telegram bot. You never rewrite "
+                     "it. One line only: APPROVE, or REJECT: <the exact line or symbol that "
+                     "breaks, and why>.")
+        prompt = body + ("REJECT if it breaks the syntax or control flow around it, changes "
+                         "behaviour nobody asked for, removes a check or a guard, hides an "
+                         "error, weakens a test, touches secrets/files/network, or could crash "
+                         "on empty/None input. Otherwise APPROVE.")
+    elif role == "specialist":
+        sys_instr = ("You check ONE narrow risk in a code change and answer in one line: "
+                     "APPROVE, or REJECT: <the concrete problem>.")
+        _risk = risk or "a behaviour change nobody asked for"
+        prompt = body + (f"The risk flagged for this change: {_risk}.\n"
+                         "Check ONLY that risk. If the change does not touch it, APPROVE.")
     else:
-        sys_instr = ("You check whether a code change actually does what it claims. Answer "
-                     "with a single line: APPROVE, or REJECT: <what is missing, in the code>.")
-        prompt = (f"Goal: {topic or '(recorded failures)'}\n"
-                  f"The author says this change does: {prop.get('why')}\n\n"
-                  "OLD:\n<<<\n" + prop.get("old", "")[:2000] + "\n>>>\n\n"
-                  "NEW:\n<<<\n" + prop.get("new", "")[:2000] + "\n>>>\n\n"
-                  "Does NEW implement the goal, and is it a COMPLETE change (not a stub, not a "
-                  "TODO, not a comment where code belongs)? REJECT if it is unrelated, partial, "
-                  "or only renames things. One line only.")
-    return _vote(await _ask_one_model(model, sys_instr, prompt))
+        sys_instr = ("You check whether a code change actually does what it claims. One line: "
+                     "APPROVE, or REJECT: <what is missing, in the code>.")
+        prompt = body + ("Does NEW implement the goal, and is it a COMPLETE change (not a stub, "
+                         "not a TODO, not a comment where code belongs)? REJECT if it is "
+                         "unrelated, partial, or only renames things.")
+    txt, model, tries = await _ask_role(role, sys_instr, prompt, deadline)
+    passed, why = _vote(txt)
+    return passed, why, model, tries
 
 
 async def _improve_panel(chat_id: int, topic: str, deadline: float) -> tuple:
-    """(ok, pid-or-reason). Propose, then critic + verifier must both approve."""
-    proposer, critic, verifier = _improve_models()
-    ok, out = await _make_proposal(chat_id, topic)
+    """The whole pipeline. (ok, pid-or-reason). Deterministic gates first, then the votes."""
+    # 1. PLANNER - what exactly should change, and what could break.
+    plan = {"goal": topic, "file": "", "risk": ""}
+    plan_txt, plan_model, _n = await _ask_role(
+        "planner",
+        "You plan ONE small, surgical code change to a Python Telegram bot. Answer in exactly "
+        "three lines and nothing else:\nGOAL: <one sentence>\nFILE: <one allowlisted file>\n"
+        "RISK: <the one thing most likely to break>",
+        f"Recorded failures to fix, most frequent first: {topic}\n"
+        f"Files that may be changed: {', '.join(IMPROVE_FILES)}",
+        deadline)
+    if plan_txt:
+        plan = _improve_plan(topic, plan_txt)
+        log.info("improve planner (%s): goal=%r file=%r", plan_model, plan["goal"][:60],
+                 plan["file"])
+    goal = plan.get("goal") or topic
+
+    # 2. EXECUTOR - one hunk, through the allowlist + AST + compile gates.
+    ok, out = await _make_proposal(chat_id, goal)
     if not ok:
         return False, out
     pid = out
     prop = _PROPOSALS.get(pid) or {}
     votes = []
-    for role, model in (("critic", critic), ("verifier", verifier)):
-        if time.monotonic() > deadline:
+    # 3. CRITIC and 5. VERIFIER are mandatory: a silent one is a NO.
+    for role in ("critic", "verifier"):
+        if time.monotonic() > deadline - 20:
             _PROPOSALS.pop(pid, None)
-            return False, "ran out of time before the review finished"
-        passed, why = await _improve_review(role, model, prop, topic)
-        votes.append(f"{role} ({model.split(':')[-1]}): {'ok' if passed else 'no'} - {why}")
-        log.info("improve %s vote on %s: %s", role, pid, why[:120])
+            return False, "ran out of time before the " + role
+        passed, why, model, tries = await _improve_review(role, prop, goal, plan.get("risk", ""),
+                                                          deadline)
+        votes.append(f"{role} ({model or 'none'}, {tries} try): "
+                     f"{'ok' if passed else 'no'} - {why[:160]}")
+        log.info("improve %s on %s: %s", role, pid, why[:120])
         if not passed:
             _PROPOSALS.pop(pid, None)
-            return False, "rejected by the " + role + ": " + why
+            return False, f"rejected by the {role}: {why}"
+    # 4. SPECIALIST is advisory: it only looks at the flagged risk, and a dead cheap model
+    #    must not be able to block a change the two real reviewers approved.
+    if plan.get("risk") and time.monotonic() < deadline - 20:
+        passed, why, model, tries = await _improve_review("specialist", prop, goal,
+                                                          plan.get("risk", ""), deadline)
+        votes.append(f"specialist ({model or 'none'}): {'ok' if passed else 'flagged'} - "
+                     f"{why[:160]}")
+        if not passed:
+            log.info("improve specialist flagged %s: %s", pid, why[:160])
     prop["votes"] = votes
+    prop["goal"] = goal
     return True, pid
 
 
+_IMPROVE_BUSY = [False]        # one run at a time, scheduled or manual
+
+
 def _improve_pick_topic(tried=()) -> str:
-    """The failure this bot actually keeps hitting, as a topic for one patch. No keyword."""
+    """The failure this bot actually keeps hitting, as a topic for one patch. No keyword.
+
+    Counts come from the lessons file AND from the persisted counters, so a redeploy that
+    wipes the file does not wipe the bot's memory of what keeps going wrong.
+    """
     from collections import Counter
     rows = _recent_lessons(300)
-    if not rows:
-        return ""
     counts = Counter(r.get("kind", "") for r in rows if r.get("kind") in _IMPROVE_KINDS)
+    if MEM is not None:
+        try:
+            for k, v in (MEM.get_state("lesson_kinds", {}) or {}).items():
+                if k in _IMPROVE_KINDS:
+                    counts[k] += int(v or 0)
+        except Exception:  # noqa: BLE001
+            pass
+    if not counts:
+        return ""
     for kind, _n in counts.most_common():
         if kind not in tried:
             return kind
@@ -14092,6 +14372,11 @@ async def _improve_session(bot, kind: str) -> dict:
     than a burst, and stops at the deadline whatever happens. It never writes code: a
     proposal is parked and the owner approves it.
     """
+    if _IMPROVE_BUSY[0]:
+        log.info("self-improve: a run is already in progress - not starting another")
+        return {"kind": kind, "minutes": 0, "tried": [], "proposal": None,
+                "notes": ["another run is still in progress"]}
+    _IMPROVE_BUSY[0] = True
     started = time.monotonic()
     deadline = started + IMPROVE_MAX_MINUTES * 60
     floor = started + IMPROVE_MIN_MINUTES * 60
@@ -14119,6 +14404,7 @@ async def _improve_session(bot, kind: str) -> dict:
             pause = min(IMPROVE_ROUND_PAUSE, floor - time.monotonic(), left - 30)
             if pause > 0:
                 await asyncio.sleep(pause)
+    _IMPROVE_BUSY[0] = False
     elapsed = (time.monotonic() - started) / 60.0
     result = {"kind": kind, "minutes": round(elapsed, 1), "tried": tried,
               "proposal": approved, "notes": notes}
@@ -14234,6 +14520,11 @@ async def cmd_improve(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
               "override.")
         return
 
+    if _IMPROVE_BUSY[0]:
+        await u.message.reply_text(
+            "A self-improvement run is already working. Let it finish - two runs at once "
+            "would only propose against each other.")
+        return
     topic = " ".join(c.args).strip() if c.args else ""
     try:
         _n = len(open(os.path.join(_HERE, "bot.py"), encoding="utf-8").read().splitlines())
@@ -14284,7 +14575,11 @@ async def cmd_brain(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
              f"*Runs by itself:* {'yes' if (SELF_IMPROVE and IMPROVE_AUTO) else 'no'} — "
              + _improve_next_text(),
              f"*One run:* {IMPROVE_MIN_MINUTES}-{IMPROVE_MAX_MINUTES} min, up to "
-             f"{IMPROVE_MAX_ROUNDS} topics, 3-model panel (propose / critic / verify).",
+             f"{IMPROVE_MAX_ROUNDS} topics, {IMPROVE_TRIES} tries per model.",
+             "*Panel:* " + " · ".join(
+                 f"{role} = {(_role_models(role) or ['none'])[0]}"
+                 f" @{_IMPROVE_ROLES[role]['level']}"
+                 for role in ("planner", "critic", "specialist", "verifier")),
              "*Never runs:* on a keyword, at a random time, or while the chat is active.",
              "",
              f"*Pending proposals:* {len(_PROPOSALS)}"]
