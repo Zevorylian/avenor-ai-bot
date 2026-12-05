@@ -6827,6 +6827,7 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
                 else:
                     # The fetch produced nothing. Say so EXPLICITLY, because the failure mode is
                     # the model quietly filling the gap and claiming it read the page.
+                    _blocked = _link_blocked_note(text or "")
                     ctx += ("\n\n=== LINK CONTENT: COULD NOT BE READ ===\n"
                             "The link in the user's message could NOT be fetched (blocked, "
                             "JavaScript-only, private, or the source was unreachable). You do NOT "
@@ -6834,7 +6835,9 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
                             "them to paste the text or a screenshot. NEVER describe, summarise or "
                             "pretend to have checked a page, repository or post you could not "
                             "read - inventing its contents is worse than saying you could not "
-                            "open it.")
+                            "open it."
+                            + ("\n\nKNOWN CAUSE for this link (say this in one short line, "
+                               "in their language): " + _blocked if _blocked else ""))
                     log.info("link could not be read for chat %s", chat_id)
                 # Numbers the reader MEASURED (views, comments, price, date) are facts.
                 # The model has denied them while looking straight at them.
@@ -8421,8 +8424,8 @@ class _Progress:
             return
         self._task = asyncio.create_task(self._later())
 
-    async def _draft(self, text: str) -> bool:
-        """One draft frame. True when this chat can use drafts.
+    async def _draft(self, frame: str) -> bool:
+        """One draft frame (already resolved by _frame()). True when the chat accepts drafts.
 
         Drafts are private-chat only: a group answers 400 TEXTDRAFT_PEER_INVALID, so the
         first refusal switches this object to the message-bubble path for the rest of the
@@ -8430,11 +8433,6 @@ class _Progress:
         """
         if self._draft_ok is False:
             return False
-        # An EMPTY text is the documented way to get Telegram's own animated "Thinking..."
-        # placeholder. Sending the same non-empty string over and over changes nothing, so
-        # there is nothing for the client to animate - which is exactly why the bubble
-        # looked like a static word.
-        frame = "" if (text or "") == "Thinking" else (text or "")
         res = await _bot_api("sendMessageDraft", {
             "chat_id": self.chat_id, "draft_id": self.draft_id, "text": frame})
         if res.get("ok"):
@@ -8456,7 +8454,7 @@ class _Progress:
         except asyncio.CancelledError:
             raise                        # cancelled while still sleeping: nothing was sent
         try:
-            if await self._draft(self.text):
+            if await self._draft(self._frame()):
                 self._msg = None         # a draft is ephemeral; nothing to delete later
                 if not self._cleared:
                     self._anim2 = asyncio.create_task(self._keep_draft())
@@ -8482,8 +8480,19 @@ class _Progress:
             log.debug("progress bubble failed: %s", str(e)[:100])
 
     def _frame(self) -> str:
-        """The text this stage sends. Empty = Telegram's own animated placeholder."""
-        return "" if (self.text or "") == "Thinking" else (self.text or "")
+        """The text this stage sends to the draft.
+
+        It used to be "" for the Thinking stage, on the theory that an empty text makes
+        Telegram draw its own animated "Thinking..." placeholder. On a real client the
+        placeholder showed dots with NO word, so the person saw an animation that never said
+        what was happening. The word is now always sent (PROGRESS_WORDS), and the animated
+        dots keep coming from sendChatAction - one does not replace the other.
+
+        PROGRESS_PLACEHOLDER=true restores the old empty-text behaviour.
+        """
+        if PROGRESS_PLACEHOLDER:
+            return "" if (self.text or "") == "Thinking" else (self.text or "")
+        return PROGRESS_WORDS.get(self.text or "", self.text or "")
 
     async def _keep_draft(self) -> None:
         """Hold the draft open, re-framing it only when the STAGE changes.
@@ -8521,7 +8530,7 @@ class _Progress:
             if frame == last_frame and now - last_at < DRAFT_KEEPALIVE:
                 self._changed.clear()        # nothing new to say yet
                 continue
-            if not await self._draft(self.text):
+            if not await self._draft(self._frame()):
                 return
             last_frame, last_at = frame, now
             self._changed.clear()
@@ -8599,6 +8608,21 @@ async def _bot_api(method: str, payload: dict, timeout: float = 10.0) -> dict:
 # Four stage names, one word each. "Kaam chal raha hai" told the person nothing: it was the
 # same bubble for a lookup, a link read and a file build. These say which one is happening.
 PROGRESS_STAGES = ("Thinking", "Searching", "Reading", "Writing")
+# What the bubble actually SAYS for each stage. One word was too little - "Searching" on its
+# own does not tell you what is being searched - and the person should be able to see, at a
+# glance, that the bot is working and on what.
+PROGRESS_WORDS = {
+    "Thinking": "Thinking…",
+    "Searching": "Searching the web…",
+    "Reading": "Reading the link…",
+    "Writing": "Writing the file…",
+}
+# true = send an EMPTY draft text for the Thinking stage and let Telegram draw its own
+# "Thinking..." placeholder. Measured on a real client, that placeholder showed the dots but
+# never the word, so the default is now false (the word is sent, the dots come from
+# sendChatAction). Set PROGRESS_PLACEHOLDER=true to get the old behaviour back.
+PROGRESS_PLACEHOLDER = (os.environ.get("PROGRESS_PLACEHOLDER", "false").strip().lower()
+                        in ("1", "true", "yes", "on"))
 # Telegram's three-dot animation is not text. `sendChatAction(typing)` is what draws the
 # animated dots the client shows, and Telegram clears the status after 5 seconds, so a bot
 # doing slow work has to refresh it. Growing a literal ". .. ..." in the message was the
@@ -8745,26 +8769,64 @@ async def _fetch(url: str, *, headers=None, params=None, timeout: float = 12, at
             return None
 
 
+# A meta block always lives in the head. Scanning a whole 3 MB page for it is both wasteful
+# and - with the old regex - pathological: see _og_meta below.
+OG_SCAN_CHARS = 400_000
+_META_TAG_RE = re.compile(r"<meta\b[^>]{0,4000}>", re.I)
+_META_ATTR_RE = re.compile(
+    r"""([A-Za-z_:][-A-Za-z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))""", re.S)
+
+
+def _meta_map(h: str) -> list:
+    """Every <meta> tag as {attr: value}. ONE linear pass, no backtracking. Pure."""
+    out = []
+    for m in _META_TAG_RE.finditer(h or ""):
+        tag, attrs = m.group(0), {}
+        for a in _META_ATTR_RE.finditer(tag):
+            v = a.group(2)
+            if v is None:
+                v = a.group(3)
+            if v is None:
+                v = a.group(4) or ""
+            attrs[a.group(1).lower()] = html.unescape(v)
+        if attrs:
+            out.append(attrs)
+    return out
+
+
 def _og_meta(h: str) -> str:
     """The Open Graph / meta block of a page.
 
-    This is what makes a social link readable at all: Instagram, X, Facebook, Reddit and
-    LinkedIn serve a JavaScript-only body, but they all still publish og:title/description in
-    the raw HTML - which is what a link preview is built from.
+    This is what makes a social link readable at all: Instagram, X, Facebook and LinkedIn
+    serve a JavaScript-only body, but they still publish og:title/description in the raw HTML.
+
+    REWRITTEN 5 Dec 2026. The old version searched, for each of six properties, this pattern:
+
+        <meta[^>]+(?:property|name)=["']og:title["'][^>]+content=["'](.*?)["']
+
+    Two `[^>]+` runs on either side of a literal, with `re.S`, over minified HTML whose
+    <script> blocks contain megabytes with no '>' in them. That is a backtracking bomb: on a
+    real 614 KB Instagram embed page it ran for OVER 25 SECONDS, and because _og_meta is
+    called from async code it blocked the event loop - every chat's reply with it. Measured,
+    not theorised. It now parses the <meta> tags once, linearly, and then just looks values up.
     """
-    def meta(prop):
-        for pat in (rf'<meta[^>]+(?:property|name)=["\']{prop}["\'][^>]+content=["\'](.*?)["\']',
-                    rf'<meta[^>]+content=["\'](.*?)["\'][^>]+(?:property|name)=["\']{prop}["\']'):
-            m = re.search(pat, h, re.S | re.I)
-            if m and m.group(1).strip():
-                return html.unescape(_strip_html(m.group(1)))
+    tags = _meta_map((h or "")[:OG_SCAN_CHARS])
+
+    def meta(*props):
+        for prop in props:
+            for d in tags:
+                key = (d.get("property") or d.get("name") or "").strip().lower()
+                if key == prop and (d.get("content") or "").strip():
+                    return _strip_html(d["content"])
         return ""
+
     bits = []
-    t = meta("og:title") or meta("twitter:title")
+    t = meta("og:title", "twitter:title")
     if not t:
-        m = re.search(r"(?is)<title[^>]*>(.*?)</title>", h)
+        m = re.search(r"(?is)<title[^>]{0,2000}>(.{0,2000}?)</title>",
+                      (h or "")[:OG_SCAN_CHARS])
         t = html.unescape(_strip_html(m.group(1))) if m else ""
-    d = meta("og:description") or meta("twitter:description") or meta("description")
+    d = meta("og:description", "twitter:description", "description")
     site = meta("og:site_name")
     if t:
         bits.append("title: " + re.sub(r"\s+", " ", t)[:200])
@@ -9135,6 +9197,18 @@ def _social_plan(url: str):
         return ("tiktok",
                 "https://www.tiktok.com/oembed?url=" + urllib.parse.quote(url, safe=""), hdrs)
 
+    # ---- Instagram: the public EMBED page, which needs no login.
+    # Measured 5 Dec 2026: https://www.instagram.com/<user>/ answers 302 ->
+    # /accounts/login/?next=..., so the og:card path below could never work for a post.
+    # /p/<code>/embed/captioned/ answers 200 with the caption, the account and the image.
+    if host == "instagram.com" or host.endswith(".instagram.com"):
+        m = re.match(r"^/(p|reel|reels|tv)/([A-Za-z0-9_-]{5,})/?", path)
+        if m:
+            kind = "reel" if m.group(1) in ("reel", "reels") else m.group(1)
+            return ("ig_embed",
+                    f"https://www.instagram.com/{kind}/{m.group(2)}/embed/captioned/", hdrs)
+        return ("og", url, hdrs)
+
     # ---- X / Twitter: the community mirror returns the post as JSON (no key)
     m = re.match(r"^/([A-Za-z0-9_]{1,20})/status(?:es)?/(\d+)", path)
     if host in _X_HOSTS and m:
@@ -9163,33 +9237,6 @@ def _clean(s, limit: int = 1200) -> str:
     """Collapse whitespace and cap - shared by every parser below."""
     t = re.sub(r"\s+", " ", _strip_html(str(s or ""))).strip()
     return t[:limit]
-
-
-def _parse_reddit(js: dict) -> str:
-    """r/<sub> post + the top few comments, from the public .json view."""
-    try:
-        post = js[0]["data"]["children"][0]["data"]
-    except Exception:  # noqa: BLE001
-        return ""
-    bits = [f"Reddit post in r/{post.get('subreddit', '?')}",
-            f"title: {_clean(post.get('title'), 300)}",
-            f"author: u/{post.get('author', '?')} | score: {post.get('score', 0)} | "
-            f"comments: {post.get('num_comments', 0)}"]
-    body = _clean(post.get("selftext") or post.get("url") or "", 1500)
-    if body:
-        bits.append("post: " + body)
-    comments = []
-    try:
-        for child in js[1]["data"]["children"][:5]:
-            d = child.get("data") or {}
-            if d.get("body"):
-                comments.append(f"- u/{d.get('author', '?')} ({d.get('score', 0)}): "
-                                + _clean(d["body"], 300))
-    except Exception:  # noqa: BLE001
-        pass
-    if comments:
-        bits.append("top comments:\n" + "\n".join(comments))
-    return "\n".join(bits)
 
 
 def _parse_reddit_rss(xml: str) -> str:
@@ -9275,32 +9322,51 @@ def _parse_bluesky(js: dict) -> str:
 
 
 def _parse_tiktok(js: dict) -> str:
-    """TikTok oEmbed card: title + author."""
+    """TikTok oEmbed card: title + author.
+
+    `author_unique_id` is NOT a field of TikTok's oEmbed response, so the old code printed
+    "@(None)" for every video. The handle is taken from author_url when it is there.
+    """
     if not isinstance(js, dict) or not js.get("title"):
         return ""
-    return "\n".join(["TikTok video",
-                      f"title: {_clean(js.get('title'), 300)}",
-                      f"author: {_clean(js.get('author_name'), 80)} "
-                      f"(@{_clean(js.get('author_unique_id'), 60)})"])
+    handle = js.get("author_unique_id") or ""
+    if not handle:
+        m = re.search(r"tiktok\.com/@([A-Za-z0-9_.]+)", str(js.get("author_url") or ""))
+        handle = m.group(1) if m else ""
+    who = _clean(js.get("author_name"), 80)
+    line = "author: " + who + ((" (@" + _clean(handle, 60) + ")") if handle else "")
+    out = ["TikTok video", f"title: {_clean(js.get('title'), 300)}", line]
+    if js.get("thumbnail_url"):
+        out.append("thumbnail: " + str(js["thumbnail_url"])[:300])
+    return "\n".join(out)
 
 
 def _parse_x(js: dict) -> str:
-    """An X/Twitter post via the public mirror: author, text, engagement, media."""
-    try:
-        tw = js["tweet"]
-    except Exception:  # noqa: BLE001
+    """An X/Twitter post via the public mirror: author, text, engagement, media.
+
+    The mirror sends `author: null` for a deleted or suspended account, and
+    `tw.get("author", {})` returns None (not {}) in that case - the next .get() then raised
+    AttributeError and the WHOLE read was thrown away. Everything here is defensive.
+    """
+    if not isinstance(js, dict):
         return ""
-    bits = [f"X post by {tw.get('author', {}).get('name', '?')} "
-            f"(@{tw.get('author', {}).get('screen_name', '?')})",
+    tw = js.get("tweet")
+    if not isinstance(tw, dict):
+        return ""
+    author = tw.get("author") if isinstance(tw.get("author"), dict) else {}
+    name = _clean(author.get("name") or "?", 80)
+    handle = _clean(author.get("screen_name") or "?", 60)
+    bits = [f"X post by {name} (@{handle})",
             f"likes: {tw.get('likes', 0)} | retweets: {tw.get('retweets', 0)} | "
             f"replies: {tw.get('replies', 0)}",
             "post: " + _clean(tw.get("text"), 1500)]
     media = ((tw.get("media") or {}).get("all") or [])
     if media:
-        kinds = ", ".join(sorted({m.get("type", "media") for m in media}))
+        kinds = ", ".join(sorted({str(m.get("type", "media")) for m in media
+                                 if isinstance(m, dict)}))
         bits.append(f"attached media: {len(media)} ({kinds})")
-    if tw.get("quote"):
-        bits.append("quoted post: " + _clean((tw["quote"] or {}).get("text"), 400))
+    if isinstance(tw.get("quote"), dict):
+        bits.append("quoted post: " + _clean(tw["quote"].get("text"), 400))
     return "\n".join(bits)
 
 
@@ -9361,26 +9427,200 @@ def _parse_oembed(js: dict) -> str:
 
 
 _SOCIAL_PARSERS = {
-    "reddit": _parse_reddit, "mastodon": _parse_mastodon, "bluesky": _parse_bluesky,
+    "mastodon": _parse_mastodon, "bluesky": _parse_bluesky,
     "tiktok": _parse_tiktok, "x": _parse_x, "tg_channel": _parse_tg_web, "tg_post": _parse_tg_web,
 }
+
+
+def _parse_ig_embed(h: str) -> tuple:
+    """An Instagram post from its public /embed/captioned/ page -> (text, image_url). Pure.
+
+    The normal post URL answers 302 -> /accounts/login (measured 5 Dec 2026), so the og:card
+    path could never read an Instagram post. The embed page is served without a login and
+    carries the caption, the account name and the image - but NOT likes or comments, so the
+    caller must not let the model guess them.
+    """
+    if not h:
+        return "", ""
+    user = ""
+    m = re.search(r'class="UsernameText"[^>]*>(.*?)<', h, re.S | re.I)
+    if m:
+        user = _clean(m.group(1), 60)
+    if not user:
+        m = re.search(r'"owner"\s*:\s*\{\s*"username"\s*:\s*"([^"]+)"', h)
+        if m:
+            user = m.group(1)
+    cap = ""
+    m = re.search(r'<div[^>]+class="Caption"[^>]*>(.*?)</div>', h, re.S | re.I)
+    if m:
+        raw = re.sub(r'<a[^>]*class="CaptionUsername"[^>]*>.*?</a>', " ", m.group(1),
+                     flags=re.S | re.I)
+        cap = _clean(raw, 1500)
+    if not cap:
+        m = re.search(r'"caption"\s*:\s*"((?:[^"\\]|\\.)*)"', h)
+        if m:
+            try:
+                cap = _clean(json.loads('"' + m.group(1) + '"'), 1500)
+            except Exception:  # noqa: BLE001
+                cap = _clean(m.group(1), 1500)
+    if not cap:
+        m = (re.search(r'property=["\']og:description["\']\s+content=["\']([^"\']*)', h)
+             or re.search(r'content=["\']([^"\']*)["\']\s+property=["\']og:description', h))
+        if m:
+            cap = _clean(html.unescape(m.group(1)), 800)
+    img = ""
+    m = re.search(r'class="EmbeddedMediaImage"[^>]*src="([^"]+)"', h)
+    if not m:
+        m = re.search(r'<img[^>]+class="[^"]*EmbeddedMediaImage[^"]*"[^>]+src="([^"]+)"', h)
+    if m:
+        img = html.unescape(m.group(1))
+    if not img:
+        m = (re.search(r'property=["\']og:image["\']\s+content=["\']([^"\']*)', h)
+             or re.search(r'content=["\']([^"\']*)["\']\s+property=["\']og:image', h))
+        if m:
+            img = html.unescape(m.group(1))
+    if not cap and not user:
+        return "", img
+    bits = [("Instagram post by @" + user) if user else "Instagram post"]
+    if cap:
+        bits.append("caption: " + cap)
+    if img:
+        bits.append("image: " + img[:300])
+    return "\n".join(bits), img
+
+
+# ---- yt-dlp: the one library that reads these platforms without any API key -------------
+# TikTok, X, Instagram, Facebook and Twitch all hide their post data behind JavaScript or a
+# login. yt-dlp (2026.11.23, Python 3.11+, Unlicense) already has an extractor for each and
+# returns the metadata as a plain dict - title, uploader, view/like/comment counts, date.
+# It is OPTIONAL on purpose: if the module is not installed the bot runs exactly as before
+# (the oEmbed/og/embed paths above), so a lean deploy cannot be broken by this.
+SOCIAL_YTDLP = (os.environ.get("SOCIAL_YTDLP", "true").strip().lower()
+                not in ("0", "false", "no", "off"))
+# Only these hosts are ever handed to yt-dlp: it must never be pointed at an arbitrary URL.
+_YTDLP_HOSTS = ("tiktok.com", "instagram.com", "twitter.com", "x.com", "facebook.com",
+                "fb.watch", "twitch.tv", "reddit.com", "threads.net", "dailymotion.com")
+_YTDLP_STATE: list = [None]          # [True/False/None] - is the module importable?
+
+
+def _ytdlp_ready() -> bool:
+    """Is yt-dlp installed? Checked once, never raises."""
+    if _YTDLP_STATE[0] is None:
+        try:
+            import importlib.util  # noqa: PLC0415
+            _YTDLP_STATE[0] = importlib.util.find_spec("yt_dlp") is not None
+        except Exception:  # noqa: BLE001
+            _YTDLP_STATE[0] = False
+        if not _YTDLP_STATE[0]:
+            log.info("yt-dlp not installed - social links use oEmbed/Open Graph only")
+    return bool(_YTDLP_STATE[0])
+
+
+class _YdlQuiet:
+    """Swallow yt-dlp's console output. It prints ERROR:/WARNING: lines straight to stderr,
+    which on a hosting platform looks like the bot itself is broken."""
+
+    def debug(self, msg):
+        if msg and not str(msg).startswith("[debug]"):
+            log.debug("yt-dlp: %s", str(msg)[:160])
+
+    def info(self, msg):
+        log.debug("yt-dlp: %s", str(msg)[:160])
+
+    def warning(self, msg):
+        log.debug("yt-dlp warning: %s", str(msg)[:160])
+
+    def error(self, msg):
+        log.debug("yt-dlp error: %s", str(msg)[:160])
+
+
+def _ytdlp_sync(url: str) -> dict:
+    """Blocking extraction (runs in a worker thread). Metadata only - nothing is downloaded."""
+    import yt_dlp  # noqa: PLC0415
+    opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "skip_download": True,
+            "socket_timeout": 12, "cachedir": False, "extract_flat": False,
+            "nocheckcertificate": False, "logger": _YdlQuiet()}
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        return ydl.extract_info(url, download=False) or {}
+
+
+def _fmt_ytdlp(info: dict) -> str:
+    """One readable facts block from a yt-dlp info dict. Pure."""
+    if not isinstance(info, dict) or not info:
+        return ""
+    bits = []
+    who = info.get("uploader") or info.get("uploader_id") or info.get("channel") or ""
+    handle = info.get("uploader_id") or info.get("channel_id") or ""
+    head = (info.get("extractor_key") or info.get("extractor") or "post")
+    bits.append(f"{head} post" + (f" by {_clean(who, 80)}" if who else "") +
+                (f" (@{_clean(handle, 60)})" if handle and handle != who else ""))
+    if info.get("title"):
+        bits.append("title: " + _clean(info.get("title"), 300))
+    stats = []
+    for key, label in (("view_count", "views"), ("like_count", "likes"),
+                       ("comment_count", "comments"), ("repost_count", "reposts")):
+        v = info.get(key)
+        if isinstance(v, int) and v >= 0:
+            stats.append(f"{label}: {v}")
+    if stats:
+        bits.append(" | ".join(stats))
+    if info.get("upload_date"):
+        _d = str(info["upload_date"])
+        bits.append("published: " + (f"{_d[0:4]}-{_d[4:6]}-{_d[6:8]}"
+                                     if len(_d) == 8 and _d.isdigit() else _d[:10]))
+    if info.get("duration"):
+        try:
+            bits.append("duration: %d:%02d" % divmod(int(info["duration"]), 60))
+        except Exception:  # noqa: BLE001
+            pass
+    if info.get("description"):
+        bits.append("description: " + _clean(info.get("description"), 800))
+    return "\n".join(b for b in bits if b)
+
+
+async def _ytdlp_meta(url: str) -> str:
+    """Metadata for a social URL via yt-dlp, or '' - never raises, never blocks the loop."""
+    if not SOCIAL_YTDLP or not _ytdlp_ready() or not url:
+        return ""
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+    except Exception:  # noqa: BLE001
+        return ""
+    if not any(host == h or host.endswith("." + h) for h in _YTDLP_HOSTS):
+        return ""
+    try:
+        info = await asyncio.wait_for(asyncio.to_thread(_ytdlp_sync, url), timeout=25)
+    except Exception as e:  # noqa: BLE001
+        log.info("yt-dlp could not read %s: %s", url[:60], str(e)[:120])
+        return ""
+    out = _fmt_ytdlp(info if isinstance(info, dict) else {})
+    if out:
+        log.info("social post read via yt-dlp: %s chars", len(out))
+    return out
 
 
 async def _social_context(url: str, chat_id: int = 0) -> str:
     """The actual post behind a social link, or '' (caller then falls back to Open Graph)."""
     plan = _social_plan(url)
     if not plan:
-        return ""
+        return await _ytdlp_meta(url)
     kind, api, headers = plan
     try:
         r = await _fetch(api, headers=headers, timeout=12, attempts=2)
         if r is None or r.status_code >= 400:
-            log.debug("social fetch failed (%s): %s", kind, url[:60])
-            return ""
+            log.info("social fetch failed (%s): %s (HTTP %s)", kind, url[:60],
+                     getattr(r, "status_code", "-"))
+            return await _ytdlp_meta(url)      # last resort, only if it is installed
         if kind in ("tg_channel", "tg_post"):
             out = _parse_tg_web(r.text)
         elif kind == "reddit_rss":
             out = _parse_reddit_rss(r.text)
+        elif kind == "ig_embed":
+            out, img = _parse_ig_embed(r.text or "")
+            if img and chat_id:
+                await _stash_link_image(chat_id, img, "the post's image")
+            if not out:
+                out = _og_meta(r.text or "")
         elif kind == "og":
             meta = _og_meta(r.text or "")
             img = re.search(r'property=["\']og:image["\']\s+content=["\']([^"\']+)',
@@ -9402,8 +9642,14 @@ async def _social_context(url: str, chat_id: int = 0) -> str:
                 js = r.json()
             except Exception:  # noqa: BLE001
                 # not JSON: fall back to the page's own card instead of returning nothing
-                return _og_meta(r.text or "") if r.text else ""
+                return _og_meta(r.text or "") if r.text else await _ytdlp_meta(url)
             out = _SOCIAL_PARSERS[kind](js)
+            if not out and r.text:
+                # The card parsed to nothing (a deleted post, a changed field): the page's own
+                # og: tags still describe it, which beats handing the model nothing at all.
+                out = _og_meta(r.text)
+        if not out:
+            out = await _ytdlp_meta(url)
         if out:
             log.info("social post read (%s): %s chars", kind, len(out))
             # If the source carried no engagement numbers, say so INSIDE the facts. Without
@@ -10032,6 +10278,21 @@ async def _read_feed(url: str, n: int = 8) -> str:
     for title, link, date in items:
         lines.append(f"- {title}" + (f"  ({date})" if date else "") + (f"\n  {link}" if link else ""))
     return f"=== FEED (latest {len(items)}) ===\n" + "\n".join(lines)
+
+
+def _link_blocked_note(text: str) -> str:
+    """A short, TRUE reason when a link could not be read, for the hosts that now block us.
+
+    Without this the bot says "could not open it" for every platform, which is unhelpful and
+    makes the bot look broken. These are measured, not guessed (5 Dec 2026):
+      * reddit.com  - .json answers 403 since May 2026 and .rss now answers 404/429
+      * instagram   - the post page answers 302 -> /accounts/login
+    """
+    low = (text or "").lower()
+    if "reddit.com" in low or "redd.it" in low:
+        return ("Reddit blocks server access without a login (its .json returns 403 and .rss "
+                "now 404/429), so the post could not be read - the text has to be pasted.")
+    return ""
 
 
 async def _read_links(text: str, limit: int = 2, chat_id: int = 0) -> str:
