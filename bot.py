@@ -721,6 +721,8 @@ CAPABILITY_GROUPS = [
         "weather, news, public holidays, arXiv papers, dictionary meanings",
     ]),
     ("Do things", [
+        "Write a real .docx, .xlsx or .pptx - not text with a different file name",
+        "Send a book from Project Gutenberg or archive.org, as one clean PDF",
         "Set reminders: /remind 30m call mom (delivered to your DM)",
         "Write a real file and attach it - notes, plan, checklist, CSV, JSON, code",
         "Create an image: /image a neon city at night",
@@ -734,6 +736,8 @@ CAPABILITY_GROUPS = [
     ]),
     ("Groups", [
         "Know the group name, member count, owner and admins",
+        "Post to our Club group and Lab/Feed channels - /channels shows them",
+        "Pass a message to the owner for you - /contact",
         "Know our Club group and Lab/Feed channels - /channels shows the links",
         "Tell who said what - it never mixes two members up",
         "Welcome new members and show the rules (/rules, /setup, /welcome)",
@@ -8255,6 +8259,10 @@ class _Progress:
     def __init__(self, bot, chat_id: int, text: str, delay: float = 2.5):
         self.bot = bot
         self.chat_id = chat_id
+        # Non-zero and stable for one answer: the same id animates in place, a new id makes
+        # a new draft. 0 is rejected outright (RANDOM_ID_INVALID).
+        self.draft_id = int(time.time() * 1000) % 2147483647 or 1
+        self._draft_ok = None           # None unknown, True works, False fall back
         self.text = text            # the stage name, e.g. "Thinking"
         self.delay = delay
         self._task = None
@@ -8273,11 +8281,39 @@ class _Progress:
             return
         self._task = asyncio.create_task(self._later())
 
+    async def _draft(self, text: str) -> bool:
+        """One draft frame. True when this chat can use drafts.
+
+        Drafts are private-chat only: a group answers 400 TEXTDRAFT_PEER_INVALID, so the
+        first refusal switches this object to the message-bubble path for the rest of the
+        turn instead of retrying it every second.
+        """
+        if self._draft_ok is False:
+            return False
+        res = await _bot_api("sendMessageDraft", {
+            "chat_id": self.chat_id, "draft_id": self.draft_id, "text": text or ""})
+        if res.get("ok"):
+            self._draft_ok = True
+            return True
+        if self._draft_ok is None:
+            log.info("sendMessageDraft unavailable here (%s) - using the message bubble",
+                     str(res.get("description") or "")[:80])
+        self._draft_ok = False
+        return False
+
     async def _later(self) -> None:
         try:
             await asyncio.sleep(self.delay)
         except asyncio.CancelledError:
             raise                        # cancelled while still sleeping: nothing was sent
+        try:
+            if await self._draft(self.text):
+                self._msg = None         # a draft is ephemeral; nothing to delete later
+                if not self._cleared:
+                    self._anim = asyncio.create_task(self._keep_draft())
+                return
+        except Exception as e:  # noqa: BLE001
+            log.debug("draft path failed (%s) - using the bubble", str(e)[:80])
         try:
             await rate_gate(self.chat_id)
             self._sending = True
@@ -8297,6 +8333,18 @@ class _Progress:
         except Exception as e:  # noqa: BLE001
             self._sending = False
             log.debug("progress bubble failed: %s", str(e)[:100])
+
+    async def _keep_draft(self) -> None:
+        """Keep the draft updating. Telegram draws the three dots itself while it moves."""
+        for _ in range(PROGRESS_MAX_TICKS * 2):
+            try:
+                await asyncio.sleep(DRAFT_EVERY)
+            except asyncio.CancelledError:
+                return
+            if self._cleared:
+                return
+            if not await self._draft(self.text):
+                return
 
     async def _keep_typing(self) -> None:
         """Keep Telegram's own three-dot typing animation alive while the turn runs.
@@ -8324,7 +8372,7 @@ class _Progress:
 
     async def _delete_now(self) -> None:
         if self._msg is None:
-            return
+            return                  # a draft (or nothing) - the client drops it by itself
         try:
             await self.bot.delete_message(chat_id=self.chat_id,
                                           message_id=self._msg.message_id)
@@ -8362,6 +8410,29 @@ class _Progress:
         await self._delete_now()
 
 
+BOT_API = "https://api.telegram.org/bot%s/%s"
+DRAFT_EVERY = 1.0          # drafts share a 20-calls-per-5-seconds budget with sendChatAction
+
+
+async def _bot_api(method: str, payload: dict, timeout: float = 10.0) -> dict:
+    """Call the Bot API directly, for methods newer than the pinned library.
+
+    sendMessageDraft arrived in Bot API 9.3 and is what actually animates: Telegram appends
+    its own three dots while a draft keeps updating, and the draft is ephemeral, so it never
+    has to be deleted.
+    """
+    if not BOT_TOKEN:
+        return {}
+    try:
+        r = await HTTP.post(BOT_API % (BOT_TOKEN, method), json=payload, timeout=timeout)
+        if not r.content:
+            return {}
+        return r.json() or {}
+    except Exception as e:  # noqa: BLE001
+        log.debug("bot api %s failed: %s", method, str(e)[:100])
+        return {}
+
+
 # Four stage names, one word each. "Kaam chal raha hai" told the person nothing: it was the
 # same bubble for a lookup, a link read and a file build. These say which one is happening.
 PROGRESS_STAGES = ("Thinking", "Searching", "Reading", "Writing")
@@ -8375,10 +8446,20 @@ PROGRESS_TYPING_EVERY = 4.0    # comfortably under Telegram's 5-second expiry
 PROGRESS_MAX_TICKS = 40        # ~3 minutes of keepalive, then stop
 
 
+_BOOK_INTENT_RE = re.compile(
+    r"\b(?:book|books|kitaab|kitab|novel|ebook|e-book|gutenberg|audiobook)\b", re.I)
+
+
 def _progress_stage(text: str) -> str:
-    """Which stage this turn is in, from the message alone. Pure."""
+    """Which stage this turn is in, from the message alone. Pure.
+
+    A book or an image is a BUILD - the bot downloads and writes a file - so it says
+    Writing, not Thinking. That was why "12th ki book do" sat on Thinking for a minute.
+    """
     t = text or ""
-    if _file_requested(t):
+    # NOT _book_query(): that returns the leftover words, so it is truthy for any sentence
+    # with two real words in it - "hello" would have counted as a book request.
+    if _file_requested(t) or _image_requested(t) or _BOOK_INTENT_RE.search(t):
         return "Writing"
     if _URL_MSG_RE.search(t):
         return "Reading"
