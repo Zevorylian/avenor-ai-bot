@@ -5278,7 +5278,7 @@ async def ask_gemini(chat_id, prompt_text: str, context: str,
 
 async def ask_gemini_stream(chat_id, prompt_text: str, context: str,
                             bot, chat_id_int, message, image=None, audio=None, doc=None,
-                            effort: str = ""):
+                            effort: str = "", draft_id: int = 0):
     if client is None or not ENABLE_STREAM:
         return None
     # Same budget gate as ask_gemini(). Streaming used to start a model call without
@@ -5294,7 +5294,7 @@ async def ask_gemini_stream(chat_id, prompt_text: str, context: str,
     _tokens = EFFORT_TOKENS.get(effort, MAX_OUTPUT_TOKENS)
     contents = [types.Content(role="user", parts=_user_parts(prompt_text, image, audio, doc))]
     sys_instr = sys_prompt_for(prompt_text) + "\n\n" + context
-    draft_id = random.randint(1, 2_000_000_000)
+    draft_id = draft_id or random.randint(1, 2_000_000_000)
     acc, last_sent, last_push, reacted = "", "", 0.0, False
     smodel = None
     try:
@@ -6715,6 +6715,7 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
             link_text = ""
             if (RESEARCH_ENABLED and text and _URL_MSG_RE.search(text)
                     and action_allowed(chat_id, "link")):
+                progress.set_stage("Reading")
                 link_text = _untrusted(await _read_links(text, 2, chat_id))
                 if link_text:
                     ctx += ("\n\n=== LINK CONTENT (fetched just now from the user's message) "
@@ -6825,6 +6826,7 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
                     and not _humour          # a joke is never fact-checked
                     and _needs_live(text) and action_allowed(chat_id, "search")):
                 await _kick_typing(c.bot, chat_id)
+                progress.set_stage("Searching")
                 pre_research = _untrusted(await free_web_search(text[:160], RESEARCH_RESULTS))
                 if pre_research:
                     ctx += ("\n\n" + pre_research +
@@ -6838,11 +6840,19 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
 
             ans = None
             if is_private and client is not None and ENABLE_STREAM:
+                # One draft per turn: the stream continues in the bubble's own draft id, and
+                # the status loop stops while it does. Two ids in one chat fight for the same
+                # slot, which is what made a "Thinking" bubble and a half-written answer
+                # flicker against each other.
+                progress.hand_off()
                 ans = await ask_gemini_stream(chat_id, prompt, _guard(ctx),
                                               c.bot, chat_id, msg, image, audio, doc,
-                                              effort="fast" if _humour else "")
+                                              effort="fast" if _humour else "",
+                                              draft_id=progress.draft_id)
                 if ans is not None:
                     reacted = True
+                else:
+                    progress.resume()
             if ans is None:
                 ans = await ask_gemini(chat_id, prompt, _guard(ctx), image, audio, doc,
                                        effort="fast" if _humour else "")
@@ -6860,6 +6870,7 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
                 if not (RESEARCH_ENABLED and q and action_allowed(chat_id, "search")):
                     break
                 await _kick_typing(c.bot, chat_id)
+                progress.set_stage("Searching")
                 results = _untrusted(await free_web_search(q, RESEARCH_RESULTS))
                 if not results:
                     log.info("research for %r returned nothing", q[:60])
@@ -7123,6 +7134,7 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
                 log.info("file action blocked for chat %s - not pasting the document", chat_id)
                 _queue = []
             if _queue:
+                progress.set_stage("Writing")      # the turn is building a file now
                 _ready: list = []
                 for _i, (_fname, _fbody) in enumerate(_queue):
                     if _i < FILE_FULL_REPAIR_COUNT or len(_fbody.strip()) < THIN_FILE_BODY:
@@ -8257,26 +8269,54 @@ class _Progress:
     and removes it again before the real answer lands - so the chat never keeps it.
     """
 
-    def __init__(self, bot, chat_id: int, text: str, delay: float = 1.2):
+    def __init__(self, bot, chat_id: int, text: str, delay: float = 1.2,
+                 draft_id: int = 0):
         self.bot = bot
         self.chat_id = chat_id
         # Non-zero and stable for one answer: the same id animates in place, a new id makes
         # a new draft. 0 is rejected outright (RANDOM_ID_INVALID).
-        self.draft_id = int(time.time() * 1000) % 2147483647 or 1
+        #
+        # The reply STREAM is handed this same id (see hand_off()), because two live drafts
+        # with two ids in one chat fight each other: the client shows whichever frame landed
+        # last, so a "Thinking" bubble and a half-written answer flickered in turn.
+        self.draft_id = draft_id or (int(time.time() * 1000) % 2147483647 or 1)
         self._draft_ok = None           # None unknown, True works, False fall back
         self.text = text            # the stage name, e.g. "Thinking"
         self.delay = delay
         self._task = None
-        self._anim = None           # the typing-status keepalive
         self._anim2 = None          # the draft frames, when the chat accepts them
+        self._changed = asyncio.Event()   # a stage moved: re-frame now, not on the next tick
+        self._handed = False        # the reply stream owns the draft right now
         self._msg = None
         self._sending = False       # a send is in flight right now
         self._cleared = False       # the answer already landed
 
     def set_stage(self, stage: str) -> None:
-        """Move to another stage name; the animation picks it up on its next tick."""
-        if stage in PROGRESS_STAGES:
+        """Move to another stage name and re-frame the draft IMMEDIATELY.
+
+        This used to only assign self.text, so the bubble never left the stage it started
+        with - "Thinking" for a lookup, a link read and a file build alike, which is why
+        every slow turn looked like the same stuck word. Nothing called it either; the
+        three call sites in _answer() are what make the stages real.
+        """
+        if stage in PROGRESS_STAGES and stage != self.text:
             self.text = stage
+            self._changed.set()
+
+    def hand_off(self) -> None:
+        """Give the draft to the reply stream: it continues in this same draft id."""
+        self._handed = True
+        _a = self._anim2
+        if _a is not None and not _a.done():
+            _a.cancel()
+
+    def resume(self) -> None:
+        """Take the draft back (the stream produced nothing, so the turn is still working)."""
+        self._handed = False
+        if self._cleared or self._draft_ok is not True:
+            return
+        if self._anim2 is None or self._anim2.done():
+            self._anim2 = asyncio.create_task(self._keep_draft())
 
     async def arm(self) -> None:
         if not self.text:
@@ -8318,11 +8358,6 @@ class _Progress:
         except asyncio.CancelledError:
             raise                        # cancelled while still sleeping: nothing was sent
         try:
-            # Start the typing status FIRST and unconditionally. It is the client's own
-            # animation, so it works even when the draft does not - one of the two always
-            # shows something moving.
-            if not self._cleared:
-                self._anim = asyncio.create_task(self._keep_typing())
             if await self._draft(self.text):
                 self._msg = None         # a draft is ephemeral; nothing to delete later
                 if not self._cleared:
@@ -8336,8 +8371,6 @@ class _Progress:
             self._msg = await self.bot.send_message(chat_id=self.chat_id, text=self.text,
                                                     link_preview_options=_NO_PREVIEW)
             self._sending = False
-            if not self._cleared:
-                self._anim = asyncio.create_task(self._keep_typing())
             if self._cleared:
                 # The answer landed while this bubble was being created. Deleting it from
                 # here is the only way it does not stay in the chat forever - this exact
@@ -8350,41 +8383,40 @@ class _Progress:
             self._sending = False
             log.debug("progress bubble failed: %s", str(e)[:100])
 
+    def _frame(self) -> str:
+        """The text this stage sends. Empty = Telegram's own animated placeholder."""
+        return "" if (self.text or "") == "Thinking" else (self.text or "")
+
     async def _keep_draft(self) -> None:
-        """Keep the draft updating. Telegram draws the three dots itself while it moves."""
-        for _ in range(PROGRESS_MAX_TICKS * 2):
+        """Hold the draft open, re-framing it only when the STAGE changes.
+
+        Telegram animates a draft when its text CHANGES, and a draft expires 30 s after its
+        last update. So: a stage change is pushed at once (that is the animation), and
+        otherwise the same frame is re-sent every DRAFT_KEEPALIVE seconds only to keep the
+        placeholder alive. Re-sending the identical word every second - what this did before
+        - animated nothing and spent the per-chat draft budget (40 calls / 30 s, shared with
+        sendChatAction), which is why the dots stuttered and then stopped.
+        """
+        last_frame, last_at = self._frame(), time.monotonic()
+        for _ in range(PROGRESS_MAX_TICKS * 8):
             try:
-                await asyncio.sleep(DRAFT_EVERY)
+                await asyncio.wait_for(self._changed.wait(), timeout=DRAFT_KEEPALIVE)
+                self._changed.clear()
+            except asyncio.TimeoutError:
+                pass
             except asyncio.CancelledError:
                 return
-            if self._cleared:
+            if self._cleared or self._handed:
                 return
+            now = time.monotonic()
+            if now - last_at < DRAFT_EVERY:      # never burst past ~1 frame/s
+                continue
+            frame = self._frame()
+            if frame == last_frame and now - last_at < DRAFT_KEEPALIVE:
+                continue
             if not await self._draft(self.text):
                 return
-
-    async def _keep_typing(self) -> None:
-        """Keep Telegram's own three-dot typing animation alive while the turn runs.
-
-        Telegram expires the status after five seconds, so it is refreshed just under that.
-        The bubble text never changes, which is the point: the animation is the client's,
-        not forty edits of a string.
-        """
-        # Send FIRST, then sleep. Telegram clears a bot's typing status the moment one of
-        # its messages arrives, so the bubble's own send wiped it - and waiting 4.5 seconds
-        # before the first refresh left a visible gap with no dots at all.
-        for _ in range(PROGRESS_MAX_TICKS):
-            if self._cleared:
-                return
-            try:
-                await self.bot.send_chat_action(chat_id=self.chat_id,
-                                                action=ChatAction.TYPING)
-            except Exception as e:  # noqa: BLE001
-                log.debug("progress typing keepalive stopped: %s", str(e)[:90])
-                return
-            try:
-                await asyncio.sleep(PROGRESS_TYPING_EVERY)
-            except asyncio.CancelledError:
-                return
+            last_frame, last_at = frame, now
 
     async def _delete_now(self) -> None:
         if self._msg is None:
@@ -8399,7 +8431,7 @@ class _Progress:
     async def finish(self) -> None:
         """Remove the bubble. Safe to call whether or not it ever appeared."""
         self._cleared = True
-        for _a in (self._anim, self._anim2):
+        for _a in (self._anim2,):
             if _a is not None and not _a.done():
                 _a.cancel()
                 try:
@@ -8427,7 +8459,10 @@ class _Progress:
 
 
 BOT_API = "https://api.telegram.org/bot%s/%s"
-DRAFT_EVERY = 1.0          # drafts share a 20-calls-per-5-seconds budget with sendChatAction
+DRAFT_EVERY = 1.0          # minimum gap between two draft frames (budget: 40 calls/30s)
+# A draft expires 30 s after its LAST update, so the same frame is re-sent well inside that
+# window. It is a keepalive, not an animation: only a CHANGE animates.
+DRAFT_KEEPALIVE = 8.0
 # Why the last draft frame was refused, verbatim. "The dots do not show" is unanswerable
 # without this: a method the API does not know and a chat that cannot take drafts look
 # identical from the outside.
@@ -8461,8 +8496,8 @@ PROGRESS_STAGES = ("Thinking", "Searching", "Reading", "Writing")
 # doing slow work has to refresh it. Growing a literal ". .. ..." in the message was the
 # wrong idea: it is not the animation anyone recognises, and it rewrites the message 40
 # times to say nothing new. The bubble now keeps one stage word and the typing action runs
-# underneath it.
-PROGRESS_TYPING_EVERY = 4.0    # comfortably under Telegram's 5-second expiry
+# underneath it - from _typing_loop(), which _answer() already starts once per turn, so the
+# bubble no longer runs a second copy of the same 4-second refresh.
 PROGRESS_MAX_TICKS = 40        # ~3 minutes of keepalive, then stop
 
 
