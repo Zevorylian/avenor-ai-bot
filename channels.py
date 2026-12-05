@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 # SPDX-License-Identifier: MIT
-# Copyright (c) 2026 Deepak Danodia (https://github.com/bydenvik)
+# Copyright (c) 2026 Deepak Danodia (https://github.com/Zevorylian)
 """Avenor channel routing: Lab is the source, Feed is the noticeboard, Club is the room.
 
 The three chats have one job each, and mixing them up is the whole bug this file prevents:
@@ -80,11 +80,8 @@ NUDGE_TTL = max(60.0, float(_env("CHANNEL_NUDGE_TTL", "600") or "600"))
 # How long after a start the FIRST nudge goes out. It used to be three minutes, which meant
 # a deploy looked broken for three minutes and the owner had no way to tell.
 NUDGE_FIRST = max(5.0, float(_env("CHANNEL_NUDGE_FIRST", "20") or "20"))
-# A hard floor between ANY two nudges in the same channel, kept on disk. Without it the
-# nudge was triggered by process start, so every restart (a redeploy, or a free-plan
-# spin-down waking up) posted another one - which is why it kept appearing with nobody
-# joining. Six hours never blocks the 48-56h schedule, but it makes a restart storm
-# structurally unable to repost.
+# A hard floor between ANY two nudges in the same channel, kept on disk. Six hours never
+# blocks the 48-56h schedule, but it makes a restart storm structurally unable to repost.
 NUDGE_MIN_GAP = max(600.0, float(_env("CHANNEL_NUDGE_MIN_GAP", "21600") or "21600"))
 
 # A person joining the channel gets the same nudge, immediately, then it deletes itself.

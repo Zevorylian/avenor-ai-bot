@@ -411,3 +411,7 @@ MIT. Keep the copyright notice. See [LICENSE](LICENSE).
 <sub>telegram ai bot · gemini telegram bot · groq fallback · python telegram bot · self-hosted ai
 assistant · telegram chatbot hindi · telegram pdf generator bot · telegram image bot · ai agent
 telegram · open source telegram bot · render deploy telegram bot</sub>
+
+---
+
+MIT licensed. Copyright (c) 2026 Deepak Danodia — see [`LICENSE`](LICENSE).

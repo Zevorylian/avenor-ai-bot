@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 # SPDX-License-Identifier: MIT
-# Copyright (c) 2026 Deepak Danodia (https://github.com/bydenvik)
+# Copyright (c) 2026 Deepak Danodia (https://github.com/Zevorylian)
 """Avenor AI — long-term memory store (separate file).
 
 Keeps a small, growing profile for every user and every chat the bot has seen:
@@ -18,6 +18,7 @@ across deploys, mount a Render Disk (or set MEMORY_FILE to a persistent path).
 """
 
 import copy
+import hashlib
 import json
 import logging
 import os
@@ -43,12 +44,10 @@ MAX_PROFILE_LEN = int(os.environ.get("MEMORY_MAX_PROFILE_LEN", "900") or "900")
 # Max pending reminders per user (0 = unlimited).
 MAX_REMINDERS = int(os.environ.get("MEMORY_MAX_REMINDERS", "50") or "50")
 
-# RLock, NOT Lock: load() can trigger a migration, the migration calls save(force=True),
-# and _flush() then takes this same lock again - from the same thread. With a plain Lock
-# that is a permanent deadlock, and 12 getters (user_basic, raw_notes, all_users, ...)
-# call load() while already holding it. Reproduced in a subprocess: the call never
-# returned. RLock makes the re-entry legal; it is the same mutual exclusion for everyone
-# else.
+# RLock, NOT Lock: load() can trigger a migration, the migration calls save(force=True), and
+# _flush() then takes this same lock again - from the same thread. With a plain Lock that is
+# a permanent deadlock, and 12 getters (user_basic, raw_notes, all_users, ...) call load()
+# while already holding it. Reproduced in a subprocess: the call never returned.
 _LOCK = threading.RLock()
 
 # ---- durable mirror (Supabase / any Postgres) -----------------------------------------
@@ -57,14 +56,24 @@ _LOCK = threading.RLock()
 # deliberately shaped for a free tier:
 #   * ONE row, the whole JSON blob. No schema to migrate, no join, no per-user query.
 #   * ONE read at boot, and only when the local file is missing or empty.
-#   * Writes are debounced to REMOTE_EVERY seconds, so a busy hour is still ~60 writes.
+#   * A write only when the store actually CHANGED (payload hash), so an idle bot writes
+#     nothing at all.
+#   * The interval backs off with the payload size: the free tier meters EGRESS, and a
+#     1.3 MB store rewritten every 60 s is ~1.8 GB/day, which kills it in days. Measured.
+#   * The payload is capped (MEMORY_REMOTE_MAX_BYTES, 1 MB) and shrunk losslessly-ish first:
+#     the transient delete queue and the oldest notes go before any user record does.
 #   * Every failure is swallowed and logged: a database that is down must never stop the bot
 #     from answering, and the local file stays the working copy.
 DB_URL = (os.environ.get("SUPABASE_DB_URL") or os.environ.get("DATABASE_URL") or "").strip()
-REMOTE_EVERY = float(os.environ.get("MEMORY_REMOTE_EVERY", "60") or "60")
+REMOTE_EVERY = float(os.environ.get("MEMORY_REMOTE_EVERY", "300") or "300")
+# Below this size the interval is exactly REMOTE_EVERY; above it, it stretches proportionally
+# (256 KB -> 1x, 1 MB -> 4x), so a big store is not rewritten every few minutes.
+REMOTE_SMALL = 256 * 1024
+REMOTE_MAX_BYTES = int(os.environ.get("MEMORY_REMOTE_MAX_BYTES", "1048576") or "1048576")
 REMOTE_TABLE = "avenor_state"
 _REMOTE_LAST = 0.0
 _REMOTE_BUSY = False
+_REMOTE_HASH: list = [""]           # hash of the last payload we actually sent
 _REMOTE_OK: list = [None]          # [True/False/None] - what /status reports
 
 
@@ -146,8 +155,8 @@ def mirror_health() -> dict:
 # The store carries an explicit schema version so a future shape change is a migration
 # step rather than a code change. v0 = every file written before this field existed.
 SCHEMA_VERSION = 1
-_DATA = {"users": {}, "chats": {}, "reminders": {}, "signals": {}, "deletes": {}, "seq": 0,
-         "version": SCHEMA_VERSION}
+_DATA = {"users": {}, "chats": {}, "reminders": {}, "signals": {}, "deletes": {}, "state": {},
+         "seq": 0, "version": SCHEMA_VERSION}
 # Self-destruct timers for our own channel posts. Kept in the store, not in the process: a
 # bare asyncio task sleeping for ten minutes dies with a redeploy, and the message is then
 # stranded forever. A due time on disk plus a sweep loop survives both a restart and the
@@ -207,6 +216,9 @@ def _load_unlocked() -> None:
             # self-improvement signals, which is the same bug the loader had for chats.
             _DATA["signals"] = raw.get("signals", {}) or {}
             _DATA["deletes"] = raw.get("deletes", {}) or {}
+            # Small named values the bot needs to survive a restart (the last self-improve
+            # run, the traffic counters). No personal data goes here.
+            _DATA["state"] = raw.get("state", {}) or {}
             _DATA["seq"] = int(raw.get("seq", 0) or 0)
             _DATA["version"] = int(raw.get("version", 0) or 0)
             if _migrate():
@@ -224,6 +236,7 @@ def _load_unlocked() -> None:
             _DATA["reminders"] = remote.get("reminders", {}) or {}
             _DATA["signals"] = remote.get("signals", {}) or {}
             _DATA["deletes"] = remote.get("deletes", {}) or {}
+            _DATA["state"] = remote.get("state", {}) or {}
             _DATA["seq"] = int(remote.get("seq", 0) or 0)
             _DATA["version"] = int(remote.get("version", 0) or SCHEMA_VERSION)
             save(force=True)
@@ -295,6 +308,38 @@ def _flush() -> None:
     _mirror_push(payload)
 
 
+def _shrink_for_mirror(payload: str, limit: int) -> str:
+    """A copy of the store that fits `limit`, or '' when it cannot be done without loss.
+
+    Order matters: the pending-delete queue is transient (it is re-derived), then the OLDEST
+    notes go, then empty chats. User records, chats with activity, reminders and counters are
+    never dropped - a mirror that silently forgets people is worse than no mirror.
+    """
+    if len(payload.encode()) <= limit:
+        return payload
+    try:
+        data = json.loads(payload)
+    except Exception:  # noqa: BLE001
+        return ""
+    data["deletes"] = {}                       # transient queue, re-derived from Telegram
+    body = json.dumps(data, ensure_ascii=False)
+    if len(body.encode()) <= limit:
+        return body
+    for keep in (3, 2, 1):                     # trim notes, newest kept
+        for u in (data.get("users") or {}).values():
+            likes = u.get("likes") or []
+            if len(likes) > keep:
+                u["likes"] = likes[-keep:]
+        body = json.dumps(data, ensure_ascii=False)
+        if len(body.encode()) <= limit:
+            return body
+    chats = data.get("chats") or {}
+    for cid in [k for k, c in chats.items() if not c.get("msgs")]:
+        chats.pop(cid, None)
+    body = json.dumps(data, ensure_ascii=False)
+    return body if len(body.encode()) <= limit else ""
+
+
 def _mirror_push(payload: str) -> None:
     """Send the store to Postgres, debounced and off the caller's thread.
 
@@ -303,16 +348,33 @@ def _mirror_push(payload: str) -> None:
     global _REMOTE_LAST, _REMOTE_BUSY
     if not DB_URL or not payload:
         return
+    h = hashlib.sha1(payload.encode("utf-8", "ignore")).hexdigest()
+    if h == _REMOTE_HASH[0]:
+        return                                 # identical to the last push: nothing to send
     now = time.time()
-    if _REMOTE_BUSY or (now - _REMOTE_LAST) < REMOTE_EVERY:
+    size = len(payload.encode("utf-8", "ignore"))
+    every = max(REMOTE_EVERY, REMOTE_EVERY * (size / float(REMOTE_SMALL)))
+    if _REMOTE_BUSY or (now - _REMOTE_LAST) < every:
         return
+    body = _shrink_for_mirror(payload, REMOTE_MAX_BYTES)
+    if not body:
+        if _REMOTE_OK[0] is not False:
+            _log.warning("memory mirror: store is %s KB and cannot be shrunk under %s KB - "
+                         "not pushing (raise MEMORY_REMOTE_MAX_BYTES)",
+                         size // 1024, REMOTE_MAX_BYTES // 1024)
+            _REMOTE_OK[0] = False
+        return
+    if body is not payload and size > REMOTE_MAX_BYTES:
+        _log.info("memory mirror: pushed a shrunk copy (%s KB -> %s KB)",
+                  size // 1024, len(body.encode()) // 1024)
     _REMOTE_BUSY = True
     _REMOTE_LAST = now
 
     def _run():
         global _REMOTE_BUSY
         try:
-            _remote_write(payload)
+            if _remote_write(body):
+                _REMOTE_HASH[0] = h
         finally:
             _REMOTE_BUSY = False
 
@@ -459,10 +521,9 @@ def count_ai(user_id, text: str) -> None:
     save()
 
 
-# Only BRACKETED TAGS that could act as instructions are stripped - not every bracket.
-# "[remember: ...]" and "[search: ...]" must go; "uses [python] daily" is a real fact and
-# used to lose the word inside the brackets. Keep this list in step with _TAG_INJECT_RE
-# in bot.py, which does the same job on the transcript.
+# Only BRACKETED TAGS that could act as instructions are stripped - not every bracket. Keep
+# this list in step with _TAG_INJECT_RE in bot.py, which does the same job on the
+# transcript.
 _MEM_TAG_RE = re.compile(
     r"\[(?:react|quote|remember|image|calc|search|file|voice|remind|convert|date|time)\b"
     r"[^\]\n]{0,200}\]", re.I)
@@ -841,6 +902,28 @@ def get_user(user_id) -> dict:
     with _LOCK:
         load()
         return _DATA["users"].get(str(user_id), {}) or {}
+
+
+def set_state(key: str, value) -> bool:
+    """Store one small named value (a timestamp, a counter map). Survives a redeploy."""
+    k = str(key or "")[:40]
+    if not k:
+        return False
+    load()
+    with _LOCK:
+        _DATA.setdefault("state", {})[k] = value
+    save()
+    return True
+
+
+def get_state(key: str, default=None):
+    """Read a value written by set_state(). Never raises."""
+    try:
+        load()
+        with _LOCK:
+            return (_DATA.get("state") or {}).get(str(key or "")[:40], default)
+    except Exception:  # noqa: BLE001
+        return default
 
 
 def stats() -> dict:

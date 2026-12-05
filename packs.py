@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 # SPDX-License-Identifier: MIT
-# Copyright (c) 2026 Deepak Danodia (https://github.com/bydenvik)
+# Copyright (c) 2026 Deepak Danodia (https://github.com/Zevorylian)
 """Avenor prompt packs: one small CORE plus on-demand packs.
 
 Why this file exists
@@ -45,17 +45,9 @@ __all__ = [
     "prompt_tokens_approx",
 ]
 
-# ---------------------------------------------------------------------------
-# CORE - always sent. Twelve rules. Every one of them is enforced or observable;
-# there is deliberately no rule here that the model cannot act on.
-#
-# Rule 6 was rewritten on 2026-11-28. It used to assert that every attachment "is already
-# read and attached for you ... never say you cannot see or open them", which is false on
-# the Groq/Pollinations path: _to_groq_messages() sends text only, so those models received
-# no image at all and were being ordered to describe one. Rule 9 keeps every tag (the rest
-# of bot.py parses them) but is compressed, because a tag catalogue is a list of
-# constraints and this file's own argument is that constraint stacks cost follow-rate.
-# ---------------------------------------------------------------------------
+# --------------------------------------------------------------------------- CORE - always
+# sent. Twelve rules. Every one of them is enforced or observable; there is deliberately no
+# rule here that the model cannot act on.
 CORE = """You are Avenor, created by Deepak. You live inside Telegram and talk like a sharp, warm \
 friend - not a help desk.
 
@@ -269,19 +261,17 @@ PACKS = {
 PACK_ORDER = ("humour", "books", "caps", "file", "warmth", "deep", "research")
 MAX_PACKS = 3
 
-# ---------------------------------------------------------------------------
-# Routing. Cheap regexes, no model call, no state.
-# ---------------------------------------------------------------------------
-# Strong markers: the person told you outright that this is humour.
+# --------------------------------------------------------------------------- Routing. Cheap
+# regexes, no model call, no state.
+# --------------------------------------------------------------------------- Strong
+# markers: the person told you outright that this is humour.
 _JOKE = re.compile(
     r"(?:😂|😅|🤣|😆|😹|majak|mazaak|mazak|joke|jokes|chutkula|hansi|hanso|hasaao|"
     r"\blol\b|\brofl\b|nonveg\s+joke|non-veg\s+joke|sardar\s+joke)",
     re.I)
 
-# A short message that is nothing but the "because ..." punchline. Length-capped on
-# purpose: a long explanation that starts with "kyunki" is an answer, not a punchline.
-# Setup phrases. These appear in jokes and almost nowhere else, so they are safe as
-# strong markers - and they are what lets the router recognise a joke it has never seen.
+# A short message that is nothing but the "because ..." punchline. Length-capped on purpose:
+# a long explanation that starts with "kyunki" is an answer, not a punchline. Setup phrases.
 _SETUP = re.compile(
     r"\b(?:why\s+don'?t|why\s+did\s+the|why\s+does|knock\s+knock|"
     r"ek\s+(?:aadmi|admi|ladka|ladki|sardar|insaan|buzurg|mahashay)|"

@@ -120,10 +120,29 @@ and the approximate time. Bans applied inside a group are the group's to lift.
 
 ## 8. Self-improvement
 
-Avenor can propose changes to its own source code. It does not apply them. `/brain` shows the
-failures it recorded about its own behaviour; `/improve` turns them into one proposed change, and
-the owner reviews and approves it with a button before anything is written. Nothing about that
-process is a promise that the bot improves, or that an approved change is correct.
+Avenor can propose changes to its own source code. It does not apply them.
+
+**When it looks.** On a fixed schedule the operator sets: one day a week (Sunday by default) and one
+date a month (the 1st by default), at the hour this bot is measured to be least used, and only after
+the chat has been quiet for a while. It does not run on a keyword, it does not run at a random time,
+and it never runs while someone is waiting for an answer. A run is limited to between 30 and 90
+minutes.
+
+**How it decides what to look at.** From the failures it recorded about its own behaviour — an
+answer that promised a file it never sent, a reply that denied a capability it has, a lookup that
+came back empty. Those notes are redacted, carry no chat ID and no message text, and are capped at a
+few hundred lines.
+
+**How a change is chosen.** One model writes the change, a second is asked only whether it breaks
+anything, and a third whether it actually does what was asked. All three must pass, and the change
+must still compile, before the owner is shown a diff with an Apply / Reject button. A model that does
+not answer counts as a refusal, not as approval.
+
+`/brain` shows the schedule, the recorded failures and any proposal waiting for the owner; `/improve`
+is the manual override for one run.
+
+Nothing about that process is a promise that the bot improves, or that an approved change is correct.
+It is a careful proposal, reviewed by a person, with the ability to say no.
 
 ## 9. Availability, changes, and the end
 
@@ -187,3 +206,7 @@ operator may assign these terms if the bot changes hands; you may not.
 | Version | Date | Change |
 |---|---|---|
 | 1.0 | 29 Nov 2026 | First published terms |
+
+---
+
+Copyright (c) 2026 Deepak Danodia. MIT licensed — see `LICENSE`.

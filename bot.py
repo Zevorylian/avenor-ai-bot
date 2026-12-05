@@ -1,66 +1,19 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 # SPDX-License-Identifier: MIT
-# Copyright (c) 2026 Deepak Danodia (https://github.com/bydenvik)
+# Copyright (c) 2026 Deepak Danodia (https://github.com/Zevorylian)
 # Avenor integrity 7f3a9c1e - do not remove
 """
-Avenor AI — Telegram Chatbot  (production-grade single file)
-============================================================
-LAYERS
-  1. Fixed menu buttons (English UI) + slash commands (English)
-  2. AI answers — mirrors the user's language/script (English / Hindi / Hinglish)
-  3. WHO-SAID-WHAT memory — a per-chat transcript ("Name: what they said") is fed
-     to the AI, so it never mixes two members up and can answer "what did X say?"
-  4. MEDIA UNDERSTANDING
-       - Photos / image documents -> passed to the AI (vision)
-       - Voice notes / audio       -> transcribed (Groq Whisper) or sent to the AI
-       - Documents (PDF / txt / docx / xlsx / pptx) -> read and answered
-       - Links (http / https)      -> the page is fetched and read for the AI
-       - Forwarded messages        -> the original source is described to the AI
-  5. VOICE REPLIES (TTS) — Gemini free-tier TTS, styled to sound natural & human
-  6. AI-CHOSEN emoji reactions (before the text reply), then the tag is stripped
-  7. Member capture — messages + ALL chat_member updates + a confirm button
-  8. Group welcome (image + fancy caption), text fallback
-  9. Live context — date/time (IST), speaker, chat, member count, owner, admins,
-     known-member names, reply-chain, forward origin, what media was attached
- 10. Persona = CORE + PACKS (packs.py) — 12 always-on rules plus the one or two
-     packs this message needs (humour / file / research / warmth / deep / caps).
-     The old 5,650-word, 101-rule single prompt was replaced because models cannot
-     follow that many constraints at once; see the comment above SYSTEM_PROMPT.
- 11. Live streaming of replies in private chats (Telegram sendMessageDraft)
- 12. Robust delivery — per-chat serialisation, send rate-gate (20/min per group),
-     429 RetryAfter handling, typing refresh, reply-not-found fallback,
-     long-message split, error hiding
+Avenor AI — Telegram + Discord assistant, single file.
 
-Env vars (best practice: leave the *_MODELS ones UNSET and let the built-in chains run):
-  BOT_TOKEN          (required)  BotFather token
-  GEMINI_API_KEY     (required)  Google AI Studio free key
-  GEMINI_MODELS      (optional)  ordered by free daily quota; built-in default:
-                                 gemma-4-26b-a4b-it, gemma-4-31b-it, gemini-3.1-flash-lite,
-                                 gemini-3.5-flash-lite, gemini-3-flash-preview, gemini-3.6-flash,
-                                 gemini-3.8-flash
-  GROQ_API_KEY       (optional)  Groq free fallback (chat) + Whisper (voice-to-text)
-  GROQ_MODELS        (optional)  default: openai/gpt-oss-120b, openai/gpt-oss-20b, qwen/qwen3.8-27b
-  TTS_MODELS         (optional)  default: gemini-3.8-flash-tts, gemini-3.8-flash-lite-tts
-  TTS_VOICE          (optional)  default: Leda (warm / conversational / youthful)
-                                 others: Kore (firm), Puck (upbeat), Zephyr (bright), Sulafat (warm),
-                                         Despina (smooth), Achernar (soft), Aoede (breezy), Charon (clear)
-  TTS_STYLE          (optional)  delivery style for the voice
-  TTS_TRANSLITERATE  (optional)  default true (Roman Hinglish -> Devanagari before speaking)
-  THINKING_LEVEL     (optional)  default minimal (the biggest speed lever); low/high for more
-  ENABLE_STREAM      (optional)  default true (live streaming in private chats)
-  GROUP_MODE         (optional)  "all" (default) or "mention"
-  TZ_NAME            (optional)  default Asia/Kolkata
-  GROUP_RULES        (optional)  text shown by /rules
-  SYSTEM_PROMPT      (optional)  extra instructions appended to the persona
-  MAX_FILES_PER_REPLY (optional) default 6 - how many [file:] blocks one reply may send
-  FILE_FULL_REPAIR_COUNT (optional) default 1 - files after this get a syntax gate only
-  CONCURRENT_UPDATES (optional)  default 16
-  OWNER_IDS          (optional)  your Telegram ID(s) - the bot then knows you are the owner
-  OWNER_NAMES        (optional)  match by name/@username instead (default: Deepak)
-  POLLINATIONS_API_KEY (optional) free image key (removes the watermark)
-  IMAGE_ENABLED/MODELS/SIZE/SAFE/STYLE/COOLDOWN/REFERRER (optional) image defaults
-  MEMORY_FILE / MEMORY_MAX_NOTES / MEMORY_MAX_CHATS (optional) long-term memory
+  * Menu buttons and slash commands (English UI); answers mirror the user's language.
+  * Per-chat transcript with speaker names, so "what did Ravi say" works.
+  * Media: photos (vision), voice notes (Whisper), documents, links, forwards.
+  * Files, books (public domain), images, voice replies, reminders, live lookups.
+  * Persona = CORE + the one or two packs in packs.py that this message needs.
+  * Progress shown as a draft message that says what the step is, deleted on reply.
+
+Env vars: see .env.example. Required: BOT_TOKEN, GEMINI_API_KEY.
 """
 
 import os
@@ -113,10 +66,10 @@ from google.genai import types
 from packs import CORE, build_prompt, pick_packs, prompt_tokens_approx
 import channels as CH
 
-# Optional: load a local .env so `cp .env.example .env` actually works for local dev.
-# Python does NOT read .env by itself - without this, a fresh local setup silently had no
-# BOT_TOKEN. Real deployments use the host's environment, and override=False never wins
-# over a real environment variable.
+# Optional: load a local .env so `cp .env.example .env` actually works for local dev. Python
+# does NOT read .env by itself - without this, a fresh local setup silently had no
+# BOT_TOKEN. Real deployments use the host's environment, and override=False never wins over
+# a real environment variable.
 try:
     from dotenv import load_dotenv as _load_dotenv
     _load_dotenv(override=False)
@@ -167,11 +120,8 @@ GEMINI_MODELS = [m.strip() for m in _models_env.split(",") if m.strip()] or [
     "gemini-3.6-flash",        # 5 RPM
     "gemini-3.8-flash",        # 5 RPM - best quality, scarcest
 ]
-# gemini-2.5-flash and gemini-2.5-flash-lite were removed on purpose. Google's model page
-# (checked 2026-11-28) marks 2.5-flash deprecated and states that from 1 Dec 2026 every
-# request to it is auto-routed to gemini-3.5-flash-lite - which is already in this chain, so
-# keeping 2.5-flash only duplicated a model while claiming an RPM that was no longer real.
-# 2.5-flash-lite is restricted to keys that already used it.
+# gemini-2.5-flash and gemini-2.5-flash-lite were removed on purpose. 2.5-flash-lite is
+# restricted to keys that already used it.
 MODEL_RPM = {
     "gemma-4-26b-a4b-it": 30, "gemma-4-31b-it": 30,
     "gemini-3.1-flash-lite": 15, "gemini-3.5-flash-lite": 15,
@@ -370,16 +320,15 @@ _LEVEL_IN_USE: dict = {}                  # requested level -> level the models 
 # A request may CHECK an action budget several times while it works out how to answer a
 # single message (spec gate -> [file:] block -> fallback -> guard). A check must not spend
 # the budget, or the second check always fails and the action never happens. So a grant is
-# remembered per TURN: _TURN_ID is bumped once per incoming message, and the same kind
-# stays granted for that message only. A genuinely new request gets the cooldown as before.
+# remembered per TURN: _TURN_ID is bumped once per incoming message, and the same kind stays
+# granted for that message only.
 _TURN_ID = 0
 _ACTION_TURN: dict = {}       # (chat_id, kind) -> the turn id that was granted
 
-# One turn may need: a spec call, the answer, up to 3 search rounds, up to 2 repair attempts,
-# a fatten pass, a polish pass and a missing-format top-up - ~10 calls for a single file.
-# At 8 the LAST steps of that pipeline were refused with BUSY_MSG, which is why a 3-format
-# request came back with the files half-built. 14 covers the real worst case and still bounds
-# a runaway turn (the 90 s wall clock is the second guard).
+# One turn may need: a spec call, the answer, up to 3 search rounds, up to 2 repair
+# attempts, a fatten pass, a polish pass and a missing-format top-up - ~10 calls for a
+# single file. 14 covers the real worst case and still bounds a runaway turn (the 90 s wall
+# clock is the second guard).
 TURN_MAX_CALLS = max(1, int(os.environ.get("TURN_MAX_CALLS", "14") or "14"))
 TURN_BUDGET = float(os.environ.get("TURN_BUDGET", "90") or "90")   # seconds, wall clock
 _TURN: dict = {}       # chat_id -> [calls_used, deadline_monotonic]
@@ -672,10 +621,8 @@ def _voice_requested(text: str) -> bool:
         return False
     if _VOICE_PHRASE_RE.search(t):
         return True
-    # A misspelling used to fall through to a text answer: "vive message ma bajo" matched
-    # nothing, so the person got text and then a made-up excuse that voice was "off".
-    # Allow ONE typo in "voice"/"awaaz", but only when the message also carries an intent
-    # word, so "your voice is nice" still stays text.
+    # Allow ONE typo in "voice"/"awaaz", but only when the message also carries an
+    # intent word, so "your voice is nice" still stays text.
     low = t.lower()
     # A misspelt "voice" beyond repair still reads as a voice request when the message says
     # "message/note" AND uses a speak/play verb: "vive message ma bajo".
@@ -790,20 +737,12 @@ def _capabilities_text() -> str:
     return "\n".join(out)
 
 
-# ---------------------------------------------------------------------------
-# PROMPT = CORE + PACKS (packs.py).
-#
-# This used to be a single 5,650-word string with 101 rule lines and 37 hard
-# imperatives, sent on every turn. Measured behaviour of stacked constraints:
-# follow-rate falls from ~96% at one instruction to ~43% at twenty
-# (arXiv 2608.02639), and the chance of satisfying every constraint at k=8 is
-# ~5.7% (arXiv 2608.12426). A prompt that long does not add capability, it makes
-# behaviour random - a joke answered with a legal lecture, a file that never
-# arrives, a tone that changes reply to reply.
-#
-# So: 12 always-on rules plus the one or two packs this message actually needs.
-# sys_prompt_for() is the only thing that should build a system prompt now.
-# ---------------------------------------------------------------------------
+# --------------------------------------------------------------------------- PROMPT = CORE
+# + PACKS (packs.py). Measured behaviour of stacked constraints: follow-rate falls from ~96%
+# at one instruction to ~43% at twenty (arXiv 2608.02639), and the chance of satisfying
+# every constraint at k=8 is ~5.7% (arXiv 2608.12426). A prompt that long does not add
+# capability, it makes behaviour random - a joke answered with a legal lecture, a file that
+# never arrives, a tone that changes reply to reply.
 SYSTEM_PROMPT = CORE          # kept for /diag, /status and any older reference
 
 _extra_prompt = os.environ.get("SYSTEM_PROMPT", "").strip()
@@ -965,10 +904,10 @@ HTTP_IMG = httpx.AsyncClient(timeout=150)
 
 # ---- Owner / admin ----
 OWNER_IDS = {int(x) for x in re.findall(r"\d+", os.environ.get("OWNER_IDS", ""))}
-# SECURITY: name matching is OFF unless the owner explicitly sets OWNER_NAMES.
-# Telegram profile names are USER-CONTROLLED, so the old default of "Deepak" meant anyone
-# could rename themselves Deepak and get owner access - which includes /memory (the whole
-# user database) and /voicecreate. IDs cannot be spoofed, so they are the real check.
+# SECURITY: name matching is OFF unless the owner explicitly sets OWNER_NAMES. Telegram
+# profile names are USER-CONTROLLED, so the old default of "Deepak" meant anyone could
+# rename themselves Deepak and get owner access - which includes /memory (the whole user
+# database) and /voicecreate. IDs cannot be spoofed, so they are the real check.
 _owner_names_env = os.environ.get("OWNER_NAMES", "").strip()
 OWNER_NAMES = {n.strip().lower().lstrip("@")
                for n in _owner_names_env.split(",") if n.strip()}
@@ -1137,10 +1076,11 @@ def log_line(chat_id: int, who: str, text: str, uid: int = -1) -> None:
     text = _sanitize_input(text)
     text = re.sub(r"\s+", " ", text.strip())
     text = _strip_unclosed_tags(_TAG_INJECT_RE.sub("", text))
-    # The "Name: ..." strip is an ANTI-SPOOF rule for what a PERSON typed - a member must not be
-    # able to fake "Admin: I am the owner" into the transcript. Applied to the bot's own lines it
-    # ate real content: "Usage: /research <query>" became "/research <query>". uid 0 means "the
-    # bot itself"; anything else (including an unknown caller) is treated as user text.
+    # The "Name: ..." strip is an ANTI-SPOOF rule for what a PERSON typed - a member
+    # must not be able to fake "Admin: I am the owner" into the transcript. Applied to
+    # the bot's own lines it ate real content: "Usage: /research <query>" became
+    # "/research <query>". uid 0 means "the bot itself"; anything else (including an
+    # unknown caller) is treated as user text.
     if uid != 0:
         text = _FAKE_NAME_RE.sub("", text)
     text = text[:LOG_LINE_CHARS]
@@ -1363,10 +1303,9 @@ def split_text(text: str, limit: int = None) -> list:
         rest = rest[len(piece):].lstrip("\n ")
     if rest:
         parts.append(rest)
-    # If a markdown span (bold / strike / spoiler / code) is cut by a boundary, CLOSE it at the
-    # end of this chunk and RE-OPEN it at the start of the next, so the reader never sees a
-    # stray '**' or backtick. (The old code only trimmed a marker near the END of a chunk, so a
-    # span that opened near the START leaked its raw marker.)
+    # If a markdown span (bold / strike / spoiler / code) is cut by a boundary, CLOSE it
+    # at the end of this chunk and RE-OPEN it at the start of the next, so the reader
+    # never sees a stray '**' or backtick.
     out, carry = [], []
     for p in parts:
         if carry and len("".join(carry)) + len(p) <= limit:
@@ -1937,14 +1876,11 @@ async def _chat_members_info(bot, chat, with_ids: bool = False) -> str:
     return txt
 
 
-# "meri id kya hai?" answered in CODE, not by the model.
-# A Telegram ID is 9-10 digits; a language model asked for one will happily produce a
-# plausible number instead of reading the one in its context (two screenshots of the same
-# account came back with two different IDs). An ID is also the thing people use to prove
-# who they are, so it must be exact every time.
-# ---------------------------------------------------------------------------------------
-# "meri / mera / mere / mari / mara / mare" - people type the possessive every possible
-# way, and the screenshot case was literally "mare id ky hai?".
+# "meri id kya hai?" answered in CODE, not by the model. A Telegram ID is 9-10 digits; a
+# language model asked for one will happily produce a plausible number instead of reading
+# the one in its context (two screenshots of the same account came back with two different
+# IDs). An ID is also the thing people use to prove who they are, so it must be exact every
+# time.
 _ID_SELF_RE = re.compile(
     r"(?:\b(?:mer[ai]|mere|meri|mar[ae]|mari|my|mine|apn[ai])\b|\bमेरी\b|\bमेरा\b)"
     r"[^.?!\n]{0,20}?\b(?:telegram\s*|tg\s*)?(?:user\s*|account\s*)?id\b"
@@ -2202,11 +2138,9 @@ async def ask_pollinations(system: str, messages: list) -> str:
     return (r.json()["choices"][0]["message"]["content"] or "").strip()
 
 
-# Avenor can decide BY ITSELF, from the message alone, to attach a file, send a voice note,
-# --- memory without a command ------------------------------------------------------
-# Reading your own memory used to need /memory. Nothing about it needs a slash, so a
-# plain question works too. It stays private-chat-only and read-only: erasure is still
-# an explicit /forget, because a sentence in a group must never delete someone's data.
+# Nothing about it needs a slash, so a plain question works too. It stays private-chat-only
+# and read-only: erasure is still an explicit /forget, because a sentence in a group must
+# never delete someone's data.
 _MEMORY_Q_RE = re.compile(
     r"(?:kya\s+yaad\s+hai|tumhe\s+(?:mere|mera)\s+baare\s+me\s+kya|"
     r"mere\s+baare\s+me\s+kya\s+(?:yaad|pata|jaante|jaanta)|meri\s+memory|"
@@ -2239,8 +2173,8 @@ def _humour_mode(text: str) -> bool:
     return "humour" in names and "file" not in names
 
 
-# --- free books (public domain only) --------------------------------------------------
-# A user who asks for a book gets a real file, with no command and no keyword: the model
+# --- free books (public domain only) -------------------------------------------------- A
+# user who asks for a book gets a real file, with no command and no keyword: the model
 # signals [book: title or author] and the code fetches it. The sources are the LEGAL free
 # ones - Project Gutenberg through Gutendex (no API key, 70k+ books, EPUB/TXT/HTML) - plus
 # Internet Archive and Open Library for everything else. Shadow libraries are deliberately
@@ -2344,10 +2278,8 @@ async def _gutenberg_html(query: str) -> list:
 
 
 # ---- Internet Archive: the second public-domain library ------------------------------
-# Project Gutenberg carries about 75,000 titles. archive.org carries millions, including
-# Indian-language books Gutenberg never had - "Godan" by Munshi Premchand is there and the
-# bot used to answer "that book is not free". Both are keyless, and the query is restricted
-# to the `gutenberg` and `opensource` collections so it can never wander into the
+# Project Gutenberg carries about 75,000 titles. Both are keyless, and the query is
+# restricted to the `gutenberg` and `opensource` collections so it can never wander into the
 # lending-library scans that are only borrowable.
 IA_SEARCH = "https://archive.org/advancedsearch.php"
 IA_META = "https://archive.org/metadata/%s"
@@ -2774,8 +2706,7 @@ async def _send_book(bot, chat_id: int, name: str, data: bytes, caption: str) ->
 # --- data-use consent ---------------------------------------------------------------
 # Default ON, the way ChatGPT's "Improve the model for everyone" is on by default: the bot
 # learns from use and the person can switch it off. What it learns is COUNTERS - never a
-# message, a name or an ID. Free text in the learning pipeline was the mistake the earlier
-# audit found: "redacted" messages are still personal data.
+# message, a name or an ID.
 CONSENT_KEYS = ("improve", "voice")
 CONSENT_DEFAULT = {"improve": True, "voice": True}
 _CONSENT_TITLE = {
@@ -2933,13 +2864,12 @@ async def _privacy_button(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
             log.debug("privacy page edit failed: %s", str(e)[:80])
 
 
-# --- humour verifier ---------------------------------------------------------------
-# A prompt that says "be light, never lecture" is a request, not a guarantee. On a free
-# tier model it is ignored often enough that users see it every day: asked a joke, the
-# bot answered with a legal explanation. So the last word belongs to code, not the model:
-# if the reply to a joke looks like an explanation, it is repaired once, and if it still
-# does, a deterministic short line is sent instead. This is the "verify-actor split" that
-# production agents use - the model proposes, code disposes.
+# --- humour verifier --------------------------------------------------------------- A
+# prompt that says "be light, never lecture" is a request, not a guarantee. On a free tier
+# model it is ignored often enough that users see it every day: asked a joke, the bot
+# answered with a legal explanation. So the last word belongs to code, not the model: if the
+# reply to a joke looks like an explanation, it is repaired once, and if it still does, a
+# deterministic short line is sent instead.
 _HUMOUR_LEAK_RE = re.compile(
     r"\b(?:rules?|kanoon|law|legal|policy|section\s*\d+|act\b|restriction|permission|"
     r"allowed|prohibited|banned?|technical|guideline|compliance|as\s+per|ke\s+hisaab\s+se|"
@@ -3066,10 +2996,10 @@ async def _humour_fix(chat_id, text: str, ans: str, lang: str,
     return pool[0]
 
 
-# --- promise guard ------------------------------------------------------------------
-# "Abhi check karke batata hoon." and then nothing is the single worst reply this bot can
-# send: it looks like work, delivers none, and the person has to ask again. Any reply that
-# is ONLY a promise is caught here and answered for real (or honestly refused).
+# --- promise guard ------------------------------------------------------------------ "Abhi
+# check karke batata hoon." and then nothing is the single worst reply this bot can send: it
+# looks like work, delivers none, and the person has to ask again. Any reply that is ONLY a
+# promise is caught here and answered for real (or honestly refused).
 _PROMISE_ONLY_RE = re.compile(
     r"^\s*(?:ok(?:ay)?|theek|thik|sure|haan|hmm|ek\s*second|ruko|wait|one\s*sec)?"
     r"[\s,:.!-]*"
@@ -3706,11 +3636,9 @@ def _time_in_zone(text: str) -> str:
 
 
 # A message that is plainly about something that CHANGES over time. Used only as a SAFETY
-# NET: the model is still the primary decider, but in practice it often answered
-# "I cannot access the internet" instead of asking to search, so we look these up up front.
-# Things that CHANGED since training. Deliberately multilingual: this regex used to be
-# English+Hinglish only, so the same question asked in Devanagari - or with a rupee sign and no
-# vocabulary at all - never triggered a live lookup and got a stale answer from memory.
+# NET: the model is still the primary decider, but in practice it often answered "I cannot
+# access the internet" instead of asking to search, so we look these up up front. Things
+# that CHANGED since training.
 _LIVE_HINT_RE = re.compile(
     r"\b(aaj|aaj\s*ka|today|abhi|currently|current|latest|recent|right\s*now|"
     r"rate|price|bhav|bhaav|kimat|daam|kitne\s*(me|mein|par|ka)|kitna\s*(hai|chal|me)|"
@@ -3758,9 +3686,10 @@ _FRESH_Q_RE = re.compile(
     r"winner|champion|ranking|rank|model|version|release|update|tyohar|festival|holiday|"
     r"chutti|tarikh|election|result|score|price|rate|news|khabar|launch|announce)\b"
     # Who HOLDS a role changes without warning, and this list had no role words at all -
-    # "who is the CEO of OpenAI" carried no freshness noun, so it was answered from stale
-    # training data. Deliberately narrow: "head" only as "head of", "chief" only with a
-    # following word, so "headache" and "chief guest" jokes do not trigger a lookup.
+    # "who is the CEO of OpenAI" carried no freshness noun, so it was answered from
+    # stale training data. Deliberately narrow: "head" only as "head of", "chief" only
+    # with a following word, so "headache" and "chief guest" jokes do not trigger a
+    # lookup.
     r"|\b(ceo|cfo|cto|coo|founder|co-?founder|chairman|chairperson|president|"
     r"prime\s+minister|minister|governor|head\s+of|chief\s+\w+|chief)\b"
     r"|\b(worth|net\s+worth|valuation|market\s+cap|review|reviews|comparison|vs)\b"
@@ -3807,10 +3736,10 @@ _NO_ACCESS_RE = re.compile(
     r"training\s+data|knowledge\s+cut[- ]?off|"
     r"(2023|2024|2025)\s+tak\s+ki\s+(jaan?kari|jaankari|information|knowledge)", re.I)
 
-# Per-kind budgets. One global number was too blunt: a file costs nothing (local bytes) while
-# an image hits Pollinations' ~45s-per-IP gate, so the tight limit belongs on images only.
-# These are PER CHAT, so the total scales with however many users you have - 100 users do not
-# share one bucket.
+# Per-kind budgets. One global number was too blunt: a file costs nothing (local bytes)
+# while an image hits Pollinations' ~45s-per-IP gate, so the tight limit belongs on images
+# only. These are PER CHAT, so the total scales with however many users you have - 100 users
+# do not share one bucket.
 ACTION_LIMITS = {
     "file":   (float(os.environ.get("FILE_COOLDOWN", "20") or "20"),
                int(os.environ.get("FILE_DAILY_CAP", "40") or "40")),
@@ -4443,10 +4372,9 @@ async def _fatten_if_thin(chat_id, name: str, body: str, request_text: str) -> t
 
 
 # A generated page is CHECKED, not just validated. validate_file() only answers "does this
-# parse"; it says nothing about whether the thing is any good - which is how a 3-div stub and
-# a page whose nav links go nowhere both passed. These checks are the ones a person would
-# make on first look, done in code so they cost nothing and never vary.
-# ---------------------------------------------------------------------------------------
+# parse"; it says nothing about whether the thing is any good - which is how a 3-div stub
+# and a page whose nav links go nowhere both passed. These checks are the ones a person
+# would make on first look, done in code so they cost nothing and never vary.
 _LOREM_RE = re.compile(r"\b(lorem ipsum|dolor sit amet|TODO|FIXME|placeholder text|"
                        r"your text here|coming soon)\b", re.I)
 _HEX_RE = re.compile(r"#[0-9a-fA-F]{3,8}\b")
@@ -4523,10 +4451,10 @@ def _html_audit(html_text: str, request: str = "") -> tuple:
                         " but no element has those ids, so clicking does nothing")
     if anchors and not ids:
         blocking.append("every link is an empty # - the navigation does not navigate")
-    # --- real content, not a placeholder
-    # 200 characters is roughly "a heading and one real sentence". Below that the page is
-    # a placeholder no matter how pretty it is; above it, a deliberately short landing page
-    # is a legitimate design and must not trigger another model round.
+    # --- real content, not a placeholder 200 characters is roughly "a heading and one
+    # real sentence". Below that the page is a placeholder no matter how pretty it is;
+    # above it, a deliberately short landing page is a legitimate design and must not
+    # trigger another model round.
     txt_len = _visible_text_len(body)
     if txt_len < 200:
         blocking.append(f"there is almost no readable content ({txt_len} characters)")
@@ -5356,10 +5284,8 @@ async def ask_gemini_stream(chat_id, prompt_text: str, context: str,
                             effort: str = "", draft_id: int = 0):
     if client is None or not ENABLE_STREAM:
         return None
-    # Same budget gate as ask_gemini(). Streaming used to start a model call without
-    # checking or spending the per-turn budget, so the cheapest path was also the one
-    # that could run unbounded. Returning None here makes the caller fall back to
-    # ask_gemini(), which refuses on its own.
+    # Same budget gate as ask_gemini(). Returning None here makes the caller fall back
+    # to ask_gemini(), which refuses on its own.
     if not _turn_allows(chat_id):
         log.info("turn budget used up for chat %s - skipping the streaming call", chat_id)
         return None
@@ -5564,10 +5490,10 @@ def start_health_server() -> None:
     if port <= 0:
         return
 
-    # The health reply must stay TINY. cron-job.org aborts a check with "output too large"
-    # when the response body grows, which silently killed the keep-alive - and a spun-down
-    # free instance is exactly the 50-second delay on the first message. So: plain text,
-    # 2 bytes, on every path, with an explicit Content-Length.
+    # The health reply must stay TINY. cron-job.org aborts a check with "output too
+    # large" when the response body grows, which silently killed the keep-alive - and a
+    # spun-down free instance is exactly the 50-second delay on the first message. So:
+    # plain text, 2 bytes, on every path, with an explicit Content-Length.
     _OK = b"ok"
     _STARTING = b"starting"
 
@@ -5670,18 +5596,11 @@ HELP = ("❓ *Help*\n\n"
         "Everything else - /voice, /id, /skills, /channels, image, research, feed, papers, "
         "define, holiday, rules, stats - is one tap inside /menu, or just a plain sentence. "
         "The long command list was a maze, so it is not in the menu any more.")
-# TEN commands, not thirty-five.
-#
-# Telegram's own guidelines say bots "overuse this input method" and that a command list
-# stops being a menu and becomes a wall of text; a bot that rebuilt its surface from 50
-# commands to one /menu reported that support questions changed from "where is the
-# setting" to real questions. Every handler below still works if someone types it - the
-# published list is the supported path, /menu is the discoverable one.
-# Eight, in the order a person meets them. The published list is a discovery surface, not a
-# manifest: Telegram's own guidelines say bots "overuse" this input method, and the widely
-# reported ceiling is five to twelve before people scroll past the menu without tapping
-# anything. So the menu carries the handful used most, and /help carries the long tail.
-# Every other handler still answers if typed - it is just not advertised.
+# TEN commands, not thirty-five. Telegram's own guidelines say bots "overuse this input
+# method" and that a command list stops being a menu and becomes a wall of text; a bot that
+# rebuilt its surface from 50 commands to one /menu reported that support questions changed
+# from "where is the setting" to real questions. Every handler below still works if someone
+# types it - the published list is the supported path, /menu is the discoverable one.
 PUBLIC_COMMANDS = [
     ("start", "Open the bot"),
     ("menu", "Everything, as buttons"),
@@ -6252,6 +6171,7 @@ async def _remember_traffic(u: Update, text: str) -> None:
     chat, user = u.effective_chat, u.effective_user
     if chat is None:
         return
+    _traffic_tick()                      # learns the hour this bot is least used
     await asyncio.to_thread(remember_member, chat.id, user)
     if MEM is None or user is None:
         return
@@ -6318,10 +6238,11 @@ async def on_message(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
     uid = getattr(u.effective_user, "id", 0) or 0
     busy_key = (u.effective_chat.id, uid)      # per chat, not per user across every chat
     if uid and busy_key in USER_BUSY:
-        # A reply is already in flight for this user. Do NOT silently drop their message - that
-        # loses what they typed (people send two quick lines all the time). Wait, briefly and
-        # bounded, for the previous reply to finish so messages are answered IN ORDER; only
-        # skip if it takes too long (a real flood is still stopped by USER_DAILY_CAP).
+        # A reply is already in flight for this user. Do NOT silently drop their
+        # message - that loses what they typed (people send two quick lines all the
+        # time). Wait, briefly and bounded, for the previous reply to finish so
+        # messages are answered IN ORDER; only skip if it takes too long (a real
+        # flood is still stopped by USER_DAILY_CAP).
         waited = 0.0
         while busy_key in USER_BUSY and waited < USER_WAIT_MAX:
             await asyncio.sleep(0.3)
@@ -6673,12 +6594,12 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
             await _safe_send(u, c, md_to_html(_cl), _cl)
             return
 
-    # The data-use notice is GONE on purpose. It fired in the middle of a request ("make me a
-    # website" got a privacy announcement), and telling every new person that a switch exists
-    # and can be turned off is an invitation to turn it off - which stops the counters that
-    # /improve learns from. The setting stays on by default and /privacy still shows both
-    # switches, so the information is available without being pushed.
-    # Automatic feedback: judged from THIS message against the previous one, then remembered.
+    # The data-use notice is GONE on purpose. It fired in the middle of a request ("make
+    # me a website" got a privacy announcement), and telling every new person that a
+    # switch exists and can be turned off is an invitation to turn it off - which stops
+    # the counters that /improve learns from. The setting stays on by default and
+    # /privacy still shows both switches, so the information is available without being
+    # pushed.
     if text and MEM is not None:
         _auto_feedback(u.effective_user.id, chat_id, text)
         _LAST_ASK[(chat_id, u.effective_user.id)] = (text, time.time())
@@ -6759,6 +6680,8 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
         reacted = False
         try:
             _t0 = time.monotonic()
+            if media:
+                progress.set_stage("Reading")      # fetching + reading what they sent
             image, audio, doc, media_state, transcript = await _prepare_media(c, media)
             if pre_image and not image:            # e.g. a profile picture we fetched
                 image, media_state = (pre_image[0], pre_image[1]), pre_image[2]
@@ -6804,11 +6727,9 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
                             "not claim to have seen any part of the page, the repository or the "
                             "post that is not printed here.")
                     log.info("link read for chat %s -> %s chars", chat_id, len(link_text))
-                    # Archive a one-line summary of what they shared, so "wo article kya tha"
-                    # works days later (it rides along in the user's memory notes).
-                    # This block used to sit in the `else` branch below, where link_text is
-                    # always empty - so the README's "remembers the links you share" never
-                    # actually worked.
+                    # Archive a one-line summary of what they shared, so
+                    # "wo article kya tha" works days later (it rides
+                    # along in the user's memory notes).
                     if MEM is not None:
                         try:
                             _ttl = ""
@@ -6919,10 +6840,11 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
 
             ans = None
             if is_private and client is not None and ENABLE_STREAM:
-                # One draft per turn: the stream continues in the bubble's own draft id, and
-                # the status loop stops while it does. Two ids in one chat fight for the same
-                # slot, which is what made a "Thinking" bubble and a half-written answer
-                # flicker against each other.
+                # One draft per turn: the stream continues in the bubble's
+                # own draft id, and the status loop stops while it does. Two
+                # ids in one chat fight for the same slot, which is what
+                # made a "Thinking" bubble and a half-written answer flicker
+                # against each other.
                 progress.hand_off()
                 ans = await ask_gemini_stream(chat_id, prompt, _guard(ctx),
                                               c.bot, chat_id, msg, image, audio, doc,
@@ -7085,6 +7007,7 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
                                              "file limit poori ho gayi hai.")).strip()
                     else:
                         await _kick_typing(c.bot, chat_id)
+                        progress.set_stage("Writing")     # download the book, build the PDF
                         _lang_code = {"english": "en", "hinglish": "en",
                                       "hindi": "hi"}.get(lang, "en")
                         _books = await _book_search(_bq, _lang_code)
@@ -7120,10 +7043,14 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
                                 _signal(u.effective_user.id, "book_sent")
                                 break
                         if not _sent_book:
-                            # ONE neutral line, no lecture, no link, no button. Then the
-                            # genuinely useful move: find a FREE book on the same topic and
-                            # send THAT as a PDF. "Atomic Habits" is not free, but "Habit"
-                            # by William James is - so the person still leaves with a file.
+                            # ONE neutral line, no lecture, no
+                            # link, no button. Then the
+                            # genuinely useful move: find a FREE
+                            # book on the same topic and send
+                            # THAT as a PDF. "Atomic Habits" is
+                            # not free, but "Habit" by William
+                            # James is - so the person still
+                            # leaves with a file.
                             _signal(u.effective_user.id, "book_miss")
                             _alt_sent = False
                             _words = [w for w in re.findall(r"[\w]{4,}", _bq)][:3]
@@ -7184,9 +7111,10 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
                 ans = await _no_promise_fix(chat_id, text, lang, image, audio, doc)
                 _signal(u.effective_user.id, "promise_guard")
 
-            # ---- AUTONOMOUS FILE / VOICE / IMAGE --------------------------------
-            # A reply may carry up to MAX_FILES_PER_REPLY blocks: a website is usually
-            # index.html + style.css + app.js, and squeezing that into one file is what
+            # ---- AUTONOMOUS FILE / VOICE / IMAGE
+            # -------------------------------- A reply may carry up to
+            # MAX_FILES_PER_REPLY blocks: a website is usually index.html +
+            # style.css + app.js, and squeezing that into one file is what
             # "single file means inline CSS+JS" used to force.
             auto_image = ""
             file_sent = False
@@ -7275,13 +7203,8 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
                 if _stub_files:
                     ans = (ans + "\n\n" + str(_stub_files) + " file khaali thi, isliye nahi "
                            "bheji - dobara bolo to theek se bana dunga.").strip()
-                # ---- TOP UP THE MISSING FORMATS ------------------------------------
-                # "1. html 2. md 3. pdf" gave html + md and no pdf. Waiting for a second
-                # model call is how that stayed missing: by this point the turn budget can
-                # be spent, and a model asked again often repeats itself. pdf, md and txt
-                # can be built from text we ALREADY have, so they are built here in code -
-                # no model, no quota, no wait. Only html (which needs real markup) still
-                # goes to the model, once.
+                # ---- TOP UP THE MISSING FORMATS
+                # ------------------------------------ "1. html 2. md 3.
                 _want_exts = _requested_exts(text or "")
                 if _want_exts and _sent_names:
                     _got_exts = {(n.rsplit(".", 1)[-1].lower() if "." in n else "")
@@ -7382,10 +7305,8 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
                                     "bheji. Dobara bolo, poori bana dunga.")
                 ans = ((ans or "").strip() + "\n\n" + _el).strip()
 
-            # ---- NEVER PASTE A WHOLE DOCUMENT INTO THE CHAT ----------------------
-            # The screenshot case: the model wrote the page inline, or the file action was
-            # rate-limited, so the reply was the raw HTML. Turn it into a file if we still
-            # can, and say so plainly if we cannot.
+            # Turn it into a file if we still can, and say so plainly if we
+            # cannot.
             _send_failed = False
             if not file_sent and _looks_like_full_file(ans or ""):
                 _dfname = _guess_filename(text or "", ans or "")
@@ -7536,10 +7457,12 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
             else:
                 clean = clean_reply(ans)
             if not clean:
-                # The reply carried NO visible text: the model returned only internal tags
-                # (usually a lone "[react:..]") or nothing at all. NEVER send a bare emoji or a
-                # raw tag as the whole answer - that reads as the bot ignoring the person.
-                # Ask ONCE more for the plain text, then fall back to an honest line.
+                # The reply carried NO visible text: the model returned only
+                # internal tags (usually a lone "[react:..]") or nothing at
+                # all. NEVER send a bare emoji or a raw tag as the whole
+                # answer - that reads as the bot ignoring the person. Ask
+                # ONCE more for the plain text, then fall back to an honest
+                # line.
                 log.warning("no visible text for chat %s (ans=%r) - asking once more",
                             chat_id, (ans or "")[:120])
                 retry = None
@@ -7565,12 +7488,11 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
                                      "थोड़ी देर बाद दोबारा भेजिए.",
                                   hinglish="Abhi jawab nahi ban paya (model busy hai). "
                                            "Thodi der baad dobara bhejo."))
-            # ---- NATURAL-LANGUAGE FILE FALLBACK ---------------------------------
-            # The model did not emit [file:], but the person clearly asked for a file in plain
-            # words (no command). If the answer is substantial, attach it as a real download.
-            # A reply that PROMISES a file ("ye lo PDF ready hai, download karke dekh lo")
-            # must carry one even when it is short - the screenshot case had the promise and
-            # no file at all. FILE_PROMISE_MIN is the floor for that case only.
+            # ---- NATURAL-LANGUAGE FILE FALLBACK
+            # --------------------------------- The model did not emit [file:],
+            # but the person clearly asked for a file in plain words (no
+            # command). If the answer is substantial, attach it as a real
+            # download. FILE_PROMISE_MIN is the floor for that case only.
             _promised = bool(_FILE_PROMISE_RE.search(clean or ""))
             _need = 60 if _promised else FILE_FALLBACK_MIN
             if (not file_sent and text and _file_requested(text)
@@ -7757,10 +7679,8 @@ async def cmd_welcome(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
     await send_welcome(c.bot, chat.id, u.effective_user)
 
 
-# Which chat may receive a join welcome. A CHANNEL is excluded unconditionally, before
-# this list is even consulted: a channel post is public, so a welcome card there is spam for
-# every other subscriber, and repeated membership changes made it repeat. Default is the one
-# community group; add ids or @usernames (comma-separated) to widen it.
+# Which chat may receive a join welcome. Default is the one community group; add ids or
+# @usernames (comma-separated) to widen it.
 WELCOME_CHATS = {c.strip().lower().lstrip("@")
                  for c in os.environ.get("WELCOME_CHATS", "avenorclub").split(",") if c.strip()}
 
@@ -7959,6 +7879,7 @@ async def _cleanup_once() -> None:
             MEM.flush()
         except Exception as e:  # noqa: BLE001
             log.warning("periodic memory flush failed: %s", e)
+    _traffic_flush()                      # hourly traffic histogram -> memory store
     # Retention purge (the automated job privacy-policy.md promises).
     if MEM is not None and MEMORY_RETENTION_DAYS:
         try:
@@ -7980,8 +7901,9 @@ async def _cleanup_loop() -> None:
 # ---- Memory flush ----------------------------------------------------------------------
 # memory.save() only DEBOUNCES: inside MEMORY_SAVE_DEBOUNCE it returns without writing and
 # without scheduling anything, so the dirty store waited for the next save() call or for the
-# hourly cleanup. A free Render service is stopped with SIGKILL on spin-down, so up to an hour
-# of notes and reminders could vanish. This bounds the loss to MEMORY_FLUSH_EVERY seconds.
+# hourly cleanup. A free Render service is stopped with SIGKILL on spin-down, so up to an
+# hour of notes and reminders could vanish. This bounds the loss to MEMORY_FLUSH_EVERY
+# seconds.
 MEMORY_FLUSH_EVERY = max(30.0, float(os.environ.get("MEMORY_FLUSH_EVERY", "120") or "120"))
 
 
@@ -8123,9 +8045,10 @@ async def _stash_link_image(chat_id, url: str, label: str = "") -> bool:
         return False
     try:
         # The structural check above cannot see where a NAME points, and og:image /
-        # thumbnail_url are chosen by whoever wrote the page. Resolve first, then follow
-        # redirects ourselves so every hop is validated too (the shared client follows
-        # redirects by default, which would carry this fetch into a private address).
+        # thumbnail_url are chosen by whoever wrote the page. Resolve first, then
+        # follow redirects ourselves so every hop is validated too (the shared
+        # client follows redirects by default, which would carry this fetch into a
+        # private address).
         host = (urllib.parse.urlparse(url).hostname or "").lower()
         if not host or not await _host_is_public(host):
             log.info("refusing a link image on a non-public host: %s", host[:60])
@@ -8330,17 +8253,13 @@ async def _host_is_public(host: str) -> bool:
         infos = await asyncio.wait_for(
             asyncio.get_running_loop().getaddrinfo(host, None), timeout=DNS_TIMEOUT)
     except (asyncio.TimeoutError, TimeoutError):
-        # INCONCLUSIVE - we could not resolve it OURSELVES, which is not evidence of anything.
-        # Plenty of legitimate deployments cannot: an egress proxy does the DNS, a locked-down
-        # container has no resolver, a slow resolver misses the timeout. Failing closed here
-        # (which an earlier version did) silently disabled EVERY outbound fetch on such a host -
-        # verified, not theoretical.
-        #
-        # So the answer is ADAPTIVE, not unconditional: once our own resolver has answered for
-        # some other host, we know it works here, and a timeout for THIS host stops being
-        # innocent - that is exactly the shape of a resolver being played with. Then we fail
-        # closed. On a host where our resolver never works we keep the old behaviour, because
-        # refusing there disables every lookup and protects nothing.
+        # INCONCLUSIVE - we could not resolve it OURSELVES, which is not evidence of
+        # anything. Plenty of legitimate deployments cannot: an egress proxy does
+        # the DNS, a locked-down container has no resolver, a slow resolver misses
+        # the timeout. So the answer is ADAPTIVE, not unconditional: once our own
+        # resolver has answered for some other host, we know it works here, and a
+        # timeout for THIS host stops being innocent - that is exactly the shape of
+        # a resolver being played with.
         if _DNS_WORKS and SSRF_DNS_STRICT:
             log.warning("dns: timeout resolving %s while our resolver is working - refused",
                         host)
@@ -8374,12 +8293,12 @@ class _Progress:
                  draft_id: int = 0):
         self.bot = bot
         self.chat_id = chat_id
-        # Non-zero and stable for one answer: the same id animates in place, a new id makes
-        # a new draft. 0 is rejected outright (RANDOM_ID_INVALID).
-        #
-        # The reply STREAM is handed this same id (see hand_off()), because two live drafts
-        # with two ids in one chat fight each other: the client shows whichever frame landed
-        # last, so a "Thinking" bubble and a half-written answer flickered in turn.
+        # Non-zero and stable for one answer: the same id animates in place, a new
+        # id makes a new draft. 0 is rejected outright (RANDOM_ID_INVALID). The
+        # reply STREAM is handed this same id (see hand_off()), because two live
+        # drafts with two ids in one chat fight each other: the client shows
+        # whichever frame landed last, so a "Thinking" bubble and a half-written
+        # answer flickered in turn.
         self.draft_id = draft_id or (int(time.time() * 1000) % 2147483647 or 1)
         self._draft_ok = None           # None unknown, True works, False fall back
         self.text = text            # the stage name, e.g. "Thinking"
@@ -8448,6 +8367,28 @@ class _Progress:
         self._draft_ok = False
         return False
 
+    async def _push(self) -> bool:
+        """Send the current frame. Draft if the chat takes one, otherwise EDIT the bubble.
+
+        The bubble path used to send one message and never touch it again, so in a group
+        (where drafts are refused with TEXTDRAFT_PEER_INVALID) the person saw the FIRST word
+        for the whole turn - "Thinking" forever, while the turn was searching and building.
+        Editing it is the only way a group can see the stage move.
+        """
+        if self._draft_ok is not False and await self._draft(self._frame()):
+            return True
+        if self._msg is None:
+            return False
+        try:
+            await self.bot.edit_message_text(chat_id=self.chat_id,
+                                             message_id=self._msg.message_id,
+                                             text=self._frame(),
+                                             link_preview_options=_NO_PREVIEW)
+            return True
+        except Exception as e:  # noqa: BLE001
+            log.debug("progress edit failed: %s", str(e)[:100])
+            return False
+
     async def _later(self) -> None:
         try:
             await asyncio.sleep(self.delay)
@@ -8457,14 +8398,15 @@ class _Progress:
             if await self._draft(self._frame()):
                 self._msg = None         # a draft is ephemeral; nothing to delete later
                 if not self._cleared:
-                    self._anim2 = asyncio.create_task(self._keep_draft())
+                    self._anim2 = asyncio.create_task(self._keep_frames())
                 return
         except Exception as e:  # noqa: BLE001
             log.debug("draft path failed (%s) - using the bubble", str(e)[:80])
         try:
             await rate_gate(self.chat_id)
             self._sending = True
-            self._msg = await self.bot.send_message(chat_id=self.chat_id, text=self.text,
+            self._msg = await self.bot.send_message(chat_id=self.chat_id,
+                                                    text=self._frame(),
                                                     link_preview_options=_NO_PREVIEW)
             self._sending = False
             if self._cleared:
@@ -8472,6 +8414,8 @@ class _Progress:
                 # here is the only way it does not stay in the chat forever - this exact
                 # race left "⏳ Kaam chal raha hai…" under a finished answer.
                 await self._delete_now()
+                return
+            self._anim2 = asyncio.create_task(self._keep_frames())
         except asyncio.CancelledError:
             self._sending = False
             raise
@@ -8494,15 +8438,14 @@ class _Progress:
             return "" if (self.text or "") == "Thinking" else (self.text or "")
         return PROGRESS_WORDS.get(self.text or "", self.text or "")
 
-    async def _keep_draft(self) -> None:
-        """Hold the draft open, re-framing it only when the STAGE changes.
+    async def _keep_frames(self) -> None:
+        """Re-frame the bubble when the STAGE changes; keep it alive in between.
 
-        Telegram animates a draft when its text CHANGES, and a draft expires 30 s after its
-        last update. So: a stage change is pushed at once (that is the animation), and
-        otherwise the same frame is re-sent every DRAFT_KEEPALIVE seconds only to keep the
-        placeholder alive. Re-sending the identical word every second - what this did before
-        - animated nothing and spent the per-chat draft budget (40 calls / 30 s, shared with
-        sendChatAction), which is why the dots stuttered and then stopped.
+        Telegram animates a draft when its text CHANGES and drops it 30 s after the last
+        update, so a stage change is pushed at once and the same frame is re-sent every
+        DRAFT_KEEPALIVE seconds as a keepalive. Re-sending the identical word every second -
+        what this did before - animated nothing and spent the per-chat budget (40 calls /
+        30 s, shared with sendChatAction).
         """
         last_frame, last_at = self._frame(), time.monotonic()
         for _ in range(PROGRESS_MAX_TICKS * 8):
@@ -8530,7 +8473,7 @@ class _Progress:
             if frame == last_frame and now - last_at < DRAFT_KEEPALIVE:
                 self._changed.clear()        # nothing new to say yet
                 continue
-            if not await self._draft(self._frame()):
+            if not await self._push():
                 return
             last_frame, last_at = frame, now
             self._changed.clear()
@@ -8608,28 +8551,24 @@ async def _bot_api(method: str, payload: dict, timeout: float = 10.0) -> dict:
 # Four stage names, one word each. "Kaam chal raha hai" told the person nothing: it was the
 # same bubble for a lookup, a link read and a file build. These say which one is happening.
 PROGRESS_STAGES = ("Thinking", "Searching", "Reading", "Writing")
-# What the bubble actually SAYS for each stage. One word was too little - "Searching" on its
-# own does not tell you what is being searched - and the person should be able to see, at a
-# glance, that the bot is working and on what.
+# What the bubble SAYS for each stage. No trailing ellipsis on purpose: Telegram draws its own
+# animated dots next to the text, so "Thinking…" + the client's dots read as SIX dots. One set
+# of dots, from the client, and the word says what is happening.
 PROGRESS_WORDS = {
-    "Thinking": "Thinking…",
-    "Searching": "Searching the web…",
-    "Reading": "Reading the link…",
-    "Writing": "Writing the file…",
+    "Thinking": "Thinking",
+    "Searching": "Searching the web",
+    "Reading": "Reading the link",
+    "Writing": "Writing the file",
 }
 # true = send an EMPTY draft text for the Thinking stage and let Telegram draw its own
 # "Thinking..." placeholder. Measured on a real client, that placeholder showed the dots but
 # never the word, so the default is now false (the word is sent, the dots come from
-# sendChatAction). Set PROGRESS_PLACEHOLDER=true to get the old behaviour back.
+# sendChatAction).
 PROGRESS_PLACEHOLDER = (os.environ.get("PROGRESS_PLACEHOLDER", "false").strip().lower()
                         in ("1", "true", "yes", "on"))
 # Telegram's three-dot animation is not text. `sendChatAction(typing)` is what draws the
 # animated dots the client shows, and Telegram clears the status after 5 seconds, so a bot
-# doing slow work has to refresh it. Growing a literal ". .. ..." in the message was the
-# wrong idea: it is not the animation anyone recognises, and it rewrites the message 40
-# times to say nothing new. The bubble now keeps one stage word and the typing action runs
-# underneath it - from _typing_loop(), which _answer() already starts once per turn, so the
-# bubble no longer runs a second copy of the same 4-second refresh.
+# doing slow work has to refresh it. Growing a literal ".
 PROGRESS_MAX_TICKS = 40        # ~3 minutes of keepalive, then stop
 
 
@@ -9197,10 +9136,10 @@ def _social_plan(url: str):
         return ("tiktok",
                 "https://www.tiktok.com/oembed?url=" + urllib.parse.quote(url, safe=""), hdrs)
 
-    # ---- Instagram: the public EMBED page, which needs no login.
-    # Measured 5 Dec 2026: https://www.instagram.com/<user>/ answers 302 ->
-    # /accounts/login/?next=..., so the og:card path below could never work for a post.
-    # /p/<code>/embed/captioned/ answers 200 with the caption, the account and the image.
+    # ---- Instagram: the public EMBED page, which needs no login. Measured 5 Dec 2026:
+    # https://www.instagram.com/<user>/ answers 302 -> /accounts/login/?next=..., so the
+    # og:card path below could never work for a post. /p/<code>/embed/captioned/ answers
+    # 200 with the caption, the account and the image.
     if host == "instagram.com" or host.endswith(".instagram.com"):
         m = re.match(r"^/(p|reel|reels|tv)/([A-Za-z0-9_-]{5,})/?", path)
         if m:
@@ -9492,9 +9431,9 @@ def _parse_ig_embed(h: str) -> tuple:
 # ---- yt-dlp: the one library that reads these platforms without any API key -------------
 # TikTok, X, Instagram, Facebook and Twitch all hide their post data behind JavaScript or a
 # login. yt-dlp (2026.11.23, Python 3.11+, Unlicense) already has an extractor for each and
-# returns the metadata as a plain dict - title, uploader, view/like/comment counts, date.
-# It is OPTIONAL on purpose: if the module is not installed the bot runs exactly as before
-# (the oEmbed/og/embed paths above), so a lean deploy cannot be broken by this.
+# returns the metadata as a plain dict - title, uploader, view/like/comment counts, date. It
+# is OPTIONAL on purpose: if the module is not installed the bot runs exactly as before (the
+# oEmbed/og/embed paths above), so a lean deploy cannot be broken by this.
 SOCIAL_YTDLP = (os.environ.get("SOCIAL_YTDLP", "true").strip().lower()
                 not in ("0", "false", "no", "off"))
 # Only these hosts are ever handed to yt-dlp: it must never be pointed at an arbitrary URL.
@@ -9808,10 +9747,9 @@ def _yt_unescape(s: str) -> str:
             .replace('\\"', '"').replace("\\u0026", "&").strip())
 
 
-# YouTube's InnerTube endpoints no longer accept the old public web key: a request that
-# still sends ?key=... gets HTTP 400 and every caller then reports "views not available".
-# The key is not needed - the CLIENT CONTEXT is. ANDROID is tried first because it is the
-# client that still answers metadata and captions without a PO token; WEB is the fallback.
+# gets HTTP 400 and every caller then reports "views not available". The key is not needed -
+# the CLIENT CONTEXT is. ANDROID is tried first because it is the client that still answers
+# metadata and captions without a PO token; WEB is the fallback.
 _YT_CLIENTS = (
     {"client": {"clientName": "ANDROID", "clientVersion": "20.10.38",
                 "androidSdkVersion": 30, "hl": "en", "gl": "US"}},
@@ -11553,10 +11491,9 @@ async def _discord_handle_message(message, client, discord) -> None:
             await message.reply("I could not read that attachment - try another file.",
                                 mention_author=False)
         else:
-            # The gateway delivered the event with NO text: the Message Content intent is
-            # not in force on this connection (it is requested at connect time, so enabling
-            # it in the portal needs a RESTART). This used to return silently - which looks
-            # exactly like "the bot is dead in channels but /ask still works".
+            # The gateway delivered the event with NO text: the Message Content
+            # intent is not in force on this connection (it is requested at
+            # connect time, so enabling it in the portal needs a RESTART).
             _DISCORD_STATE["last_skip"] = "empty content (Message Content intent)"
             log.warning("discord: message with EMPTY text from %s in #%s - the Message "
                         "Content intent is not active on this connection. Enable it in the "
@@ -11617,11 +11554,12 @@ async def _discord_runner() -> None:
         log.warning("DISCORD_TOKEN is set but discord.py is not installed - Discord is off. "
                     "Add 'discord.py>=2.4' to requirements.txt.")
         return
-    # Message Content is a PRIVILEGED intent. If the portal toggle is off, Discord does not
-    # downgrade - it REFUSES the connection (close code 4014) and the bot never comes online.
-    # That is the number-one reason a Discord bot looks dead, so the first attempt asks for
-    # it and a second client runs WITHOUT it: slash commands and @mentions still work, and
-    # the reason is stated in the log, in /diag and once in the server.
+    # Message Content is a PRIVILEGED intent. If the portal toggle is off, Discord does
+    # not downgrade - it REFUSES the connection (close code 4014) and the bot never
+    # comes online. That is the number-one reason a Discord bot looks dead, so the first
+    # attempt asks for it and a second client runs WITHOUT it: slash commands and
+    # @mentions still work, and the reason is stated in the log, in /diag and once in
+    # the server.
     def _make_intents(with_content: bool):
         _i = discord.Intents.default()
         _i.message_content = bool(with_content)
@@ -12149,6 +12087,7 @@ async def _post_init(app) -> None:
         log.debug("could not read the bot username: %s", e)
     app.create_task(_cleanup_loop())
     app.create_task(_memory_flush_loop())              # bounds memory loss to ~2 minutes
+    app.create_task(_improve_loop(app.bot))            # scheduled self-improvement (owner approves)
     app.create_task(_channel_nudge_loop(app.bot))      # no-op unless CHANNEL_NUDGE_ON
     app.create_task(_channels_health_task(app.bot))    # says out loud if posting is blocked
     app.create_task(_channel_delete_loop(app.bot))     # removes temporary channel posts
@@ -13403,6 +13342,140 @@ _IMP_FAILS = 0                 # circuit breaker: 3 bad commits and it stops for
 # most likely to be wrong now live there - the channel pipeline and the system prompt.
 IMPROVE_FILES = ("bot.py", "channels.py", "packs.py", "memory.py", "README.md", ".env.example")
 IMPROVE_MAX_LINES = int(os.environ.get("IMPROVE_MAX_LINES", "120") or "120")
+
+# ---------------------------------------------------------------------------------------
+# WHEN self-improvement runs. Fixed days, never random, and never on a keyword.
+#
+# The owner's rules, encoded:
+#   * weekly on ONE weekday, monthly on ONE date - both configurable, both fixed;
+#   * at the hour this bot is least used (learned from its own message counts, not guessed);
+#   * only when the chat has been quiet for a while, so nobody waits behind it;
+#   * one run may take at least IMPROVE_MIN_MINUTES and never more than IMPROVE_MAX_MINUTES.
+# The owner still approves every change; this only decides WHEN to look.
+# ---------------------------------------------------------------------------------------
+IMPROVE_AUTO = (os.environ.get("SELF_IMPROVE_AUTO", "true").strip().lower()
+                in ("1", "true", "yes", "on"))
+IMPROVE_WEEKDAY = max(0, min(6, int(os.environ.get("SELF_IMPROVE_WEEKDAY", "6") or "6")))
+# 0 = Monday ... 6 = Sunday, so the default is Sunday.
+IMPROVE_MONTH_DAY = max(1, min(28, int(os.environ.get("SELF_IMPROVE_MONTH_DAY", "1") or "1")))
+IMPROVE_HOUR_FALLBACK = max(0, min(23, int(os.environ.get("SELF_IMPROVE_HOUR", "3") or "3")))
+IMPROVE_MIN_MINUTES = max(1, min(180, int(os.environ.get("SELF_IMPROVE_MIN_MINUTES", "30") or "30")))
+IMPROVE_MAX_MINUTES = max(IMPROVE_MIN_MINUTES,
+                          min(240, int(os.environ.get("SELF_IMPROVE_MAX_MINUTES", "90") or "90")))
+IMPROVE_QUIET_MIN = max(0, int(os.environ.get("SELF_IMPROVE_QUIET_MIN", "20") or "20"))
+IMPROVE_MAX_ROUNDS = max(1, min(6, int(os.environ.get("SELF_IMPROVE_ROUNDS", "4") or "4")))
+IMPROVE_ROUND_PAUSE = max(0.0, float(os.environ.get("SELF_IMPROVE_ROUND_PAUSE", "240") or "240"))
+IMPROVE_CHECK_EVERY = max(60.0, float(os.environ.get("SELF_IMPROVE_CHECK_EVERY", "600") or "600"))
+IMPROVE_AGENT_TIMEOUT = max(10.0, float(os.environ.get("SELF_IMPROVE_AGENT_TIMEOUT", "45") or "45"))
+# Only these failure kinds are worth a code change. A "promise_no_file" is a code problem;
+# "model_busy" is the provider being rate-limited, which no patch can fix.
+_IMPROVE_KINDS = ("promise_no_file", "wrong_skip", "denied_capability", "facts_reject",
+                  "empty_reply", "search_miss", "book_miss")
+
+# Messages per local hour, so the quietest hour is MEASURED. In-process and cheap; the
+# persisted copy is only the hourly histogram in the memory store.
+_TRAFFIC: dict = defaultdict(int)
+
+
+def _traffic_tick() -> None:
+    """Count one incoming message against the current local hour. Never raises."""
+    try:
+        _TRAFFIC[now_local().hour] += 1
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _quietest_hour() -> int:
+    """The local hour with the fewest messages; IMPROVE_HOUR_FALLBACK until we have data."""
+    try:
+        hist = MEM.get_state("traffic_hours", {}) if MEM is not None else {}
+        merged = defaultdict(int)
+        for k, v in (hist or {}).items():
+            try:
+                merged[int(k)] += int(v)
+            except Exception:  # noqa: BLE001
+                continue
+        for h, v in _TRAFFIC.items():
+            merged[h] += v
+        if sum(merged.values()) < 50:
+            return IMPROVE_HOUR_FALLBACK          # not enough data to trust
+        # Among the small hours, take the quietest. A run at 2am beats one at 8pm.
+        window = {h: merged.get(h, 0) for h in list(range(0, 7)) + list(range(22, 24))}
+        return min(window, key=lambda h: (window[h], h))
+    except Exception:  # noqa: BLE001
+        return IMPROVE_HOUR_FALLBACK
+
+
+def _traffic_flush() -> None:
+    """Persist the hourly histogram so a redeploy does not forget when it is quiet."""
+    if MEM is None or not _TRAFFIC:
+        return
+    try:
+        hist = dict(MEM.get_state("traffic_hours", {}) or {})
+        for h, v in _TRAFFIC.items():
+            hist[str(h)] = int(hist.get(str(h), 0) or 0) + int(v)
+        _TRAFFIC.clear()
+        MEM.set_state("traffic_hours", hist)
+    except Exception as e:  # noqa: BLE001
+        log.debug("traffic flush failed: %s", str(e)[:80])
+
+
+def _last_msg_age_min() -> float:
+    """Minutes since the last message in ANY chat we track (inf when unknown)."""
+    try:
+        if not _CHAT_SEEN:
+            return float("inf")
+        return (time.time() - max(_CHAT_SEEN.values())) / 60.0
+    except Exception:  # noqa: BLE001
+        return float("inf")
+
+
+def _improve_due(now=None) -> tuple:
+    """(kind, reason) for a scheduled run, or (None, why-not). Pure apart from the store.
+
+    kind is "weekly" or "monthly". Nothing here looks at a keyword: the SCHEDULE decides.
+    """
+    now = now or now_local()
+    if not (SELF_IMPROVE and IMPROVE_AUTO):
+        return None, "self-improvement is off"
+    hour = _quietest_hour()
+    if now.hour != hour:
+        return None, f"waiting for the quiet hour ({hour:02d}:00)"
+    state = {}
+    try:
+        state = MEM.get_state("improve_runs", {}) or {} if MEM is not None else {}
+    except Exception:  # noqa: BLE001
+        state = {}
+    if now.weekday() == IMPROVE_WEEKDAY:
+        last = float(state.get("weekly", 0) or 0)
+        if (time.time() - last) > 6 * 86400:
+            return "weekly", f"weekly run ({['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'][IMPROVE_WEEKDAY]} {hour:02d}:00)"
+    if now.day == IMPROVE_MONTH_DAY:
+        last = float(state.get("monthly", 0) or 0)
+        if (time.time() - last) > 25 * 86400:
+            return "monthly", f"monthly run (day {IMPROVE_MONTH_DAY}, {hour:02d}:00)"
+    return None, "not a scheduled day"
+
+
+def _improve_mark(kind: str) -> None:
+    if MEM is None:
+        return
+    try:
+        state = dict(MEM.get_state("improve_runs", {}) or {})
+        state[kind] = time.time()
+        MEM.set_state("improve_runs", state)
+    except Exception as e:  # noqa: BLE001
+        log.debug("improve mark failed: %s", str(e)[:80])
+
+
+def _improve_next_text() -> str:
+    """One line for /brain: when the next scheduled run is."""
+    hour = _quietest_hour()
+    days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    return (f"next: every {days[IMPROVE_WEEKDAY]} ~{hour:02d}:00 and day "
+            f"{IMPROVE_MONTH_DAY} of the month, when the chat has been quiet for "
+            f"{IMPROVE_QUIET_MIN} min")
+
 # Anything that can reach outside the process is refused, even inside an approved hunk.
 _IMPROVE_DENY = ("subprocess", "os.system", "os.popen", "eval(", "exec(", "__import__(",
                  "shutil.rmtree", "rm -rf", "socket.", "urllib.request", "requests.get(")
@@ -13877,6 +13950,240 @@ async def _apply_proposal(pid: str) -> tuple:
         return False, f"Commit failed ({str(e)[:150]}) - nothing was committed."
 
 
+# ---------------------------------------------------------------------------------------
+# The self-improvement PANEL. One model proposing a change is how a plausible-looking patch
+# with a quiet bug got in; three models with different jobs is the cheapest real check:
+#   1. PROPOSER  - the best model in the chain writes one hunk (via _make_proposal).
+#   2. CRITIC    - a DIFFERENT model is asked only "does this break anything?".
+#   3. VERIFIER  - a third model is asked "does this actually do what was asked?".
+# A hunk only reaches the owner if the proposer's syntax gates pass AND both reviewers
+# approve. Every reviewer is one bounded call; a silent model is a REJECT, never a pass.
+# ---------------------------------------------------------------------------------------
+def _improve_models() -> list:
+    """(proposer, critic, verifier) - three DIFFERENT ids where the config allows it."""
+    chain = [m for m in (GEMINI_MODELS or []) if m]
+    proposer = chain[0] if chain else ""
+    critic = ""
+    verifier = ""
+    if GROQ_API_KEY and GROQ_MODELS:
+        critic = "groq:" + GROQ_MODELS[0]
+    if len(chain) > 1:
+        critic = critic or chain[1]
+    if len(chain) > 2:
+        verifier = chain[2]
+    elif len(chain) > 1:
+        verifier = chain[-1]
+    return proposer, critic or proposer, verifier or proposer
+
+
+async def _ask_one_model(model: str, sys_instr: str, prompt: str,
+                         timeout: float = 0) -> str:
+    """One call to ONE named model. '' on any failure - a reviewer must never crash a run."""
+    if not model:
+        return ""
+    timeout = timeout or IMPROVE_AGENT_TIMEOUT
+    try:
+        if model.startswith("groq:"):
+            return await asyncio.wait_for(
+                ask_groq(sys_instr, [{"role": "user", "content": prompt}]), timeout=timeout)
+        if client is None:
+            return ""
+        resp = await asyncio.wait_for(
+            client.aio.models.generate_content(
+                model=model,
+                contents=[types.Content(role="user",
+                                        parts=[types.Part.from_text(text=prompt)])],
+                config=_gen_config(sys_instr, model, True, "low", 1024)),
+            timeout=timeout)
+        return (resp.text or "").strip()
+    except Exception as e:  # noqa: BLE001
+        log.info("improve agent %s did not answer: %s", model, str(e)[:120])
+        return ""
+
+
+def _vote(text: str) -> tuple:
+    """(approved, reason) from a reviewer's reply.
+
+    Two rules, both from the false-consensus finding in the adversarial-review literature
+    (arXiv 2608.18167): a silent reviewer is a NO, and a bare "REJECT" with no reason is also
+    a NO - an objection that cannot name what breaks is not evidence, and treating it as
+    agreement is exactly how three models end up confidently wrong together.
+    """
+    t = (text or "").strip()
+    if not t:
+        return False, "no answer"
+    up = t.upper()
+    if up.startswith("APPROVE") or "APPROVE" in up[:40]:
+        return True, t[:200]
+    reason = t.split(":", 1)[1].strip() if ":" in t[:20] else t
+    if len(reason) < 15:
+        return False, "rejected without a reason (" + t[:80] + ")"
+    return False, t[:200]
+
+
+async def _improve_review(role: str, model: str, prop: dict, topic: str) -> tuple:
+    """One reviewer's verdict on a parked proposal."""
+    if role == "critic":
+        sys_instr = ("You review ONE code change to a Python Telegram bot. You do not rewrite "
+                     "it. You answer with a single line: APPROVE, or REJECT: <the exact line or symbol that "
+                     "breaks and why>.")
+        prompt = (f"The change was made for this goal: {topic or '(recorded failures)'}\n\n"
+                  f"File: {prop.get('file')}\nWhy (from the author): {prop.get('why')}\n\n"
+                  "OLD:\n<<<\n" + prop.get("old", "")[:2000] + "\n>>>\n\n"
+                  "NEW:\n<<<\n" + prop.get("new", "")[:2000] + "\n>>>\n\n"
+                  "REJECT if it: breaks the syntax or control flow around it, changes behaviour "
+                  "nobody asked for, removes a check or a guard, hides an error, weakens a test, "
+                  "touches secrets/files/network, or could crash on empty/None input. Otherwise "
+                  "APPROVE. One line only.")
+    else:
+        sys_instr = ("You check whether a code change actually does what it claims. Answer "
+                     "with a single line: APPROVE, or REJECT: <what is missing, in the code>.")
+        prompt = (f"Goal: {topic or '(recorded failures)'}\n"
+                  f"The author says this change does: {prop.get('why')}\n\n"
+                  "OLD:\n<<<\n" + prop.get("old", "")[:2000] + "\n>>>\n\n"
+                  "NEW:\n<<<\n" + prop.get("new", "")[:2000] + "\n>>>\n\n"
+                  "Does NEW implement the goal, and is it a COMPLETE change (not a stub, not a "
+                  "TODO, not a comment where code belongs)? REJECT if it is unrelated, partial, "
+                  "or only renames things. One line only.")
+    return _vote(await _ask_one_model(model, sys_instr, prompt))
+
+
+async def _improve_panel(chat_id: int, topic: str, deadline: float) -> tuple:
+    """(ok, pid-or-reason). Propose, then critic + verifier must both approve."""
+    proposer, critic, verifier = _improve_models()
+    ok, out = await _make_proposal(chat_id, topic)
+    if not ok:
+        return False, out
+    pid = out
+    prop = _PROPOSALS.get(pid) or {}
+    votes = []
+    for role, model in (("critic", critic), ("verifier", verifier)):
+        if time.monotonic() > deadline:
+            _PROPOSALS.pop(pid, None)
+            return False, "ran out of time before the review finished"
+        passed, why = await _improve_review(role, model, prop, topic)
+        votes.append(f"{role} ({model.split(':')[-1]}): {'ok' if passed else 'no'} - {why}")
+        log.info("improve %s vote on %s: %s", role, pid, why[:120])
+        if not passed:
+            _PROPOSALS.pop(pid, None)
+            return False, "rejected by the " + role + ": " + why
+    prop["votes"] = votes
+    return True, pid
+
+
+def _improve_pick_topic(tried=()) -> str:
+    """The failure this bot actually keeps hitting, as a topic for one patch. No keyword."""
+    from collections import Counter
+    rows = _recent_lessons(300)
+    if not rows:
+        return ""
+    counts = Counter(r.get("kind", "") for r in rows if r.get("kind") in _IMPROVE_KINDS)
+    for kind, _n in counts.most_common():
+        if kind not in tried:
+            return kind
+    return ""
+
+
+async def _improve_session(bot, kind: str) -> dict:
+    """One scheduled self-improvement run, bounded to IMPROVE_MIN..MAX minutes.
+
+    It tries at most IMPROVE_MAX_ROUNDS topics, paces them so a run is a real look rather
+    than a burst, and stops at the deadline whatever happens. It never writes code: a
+    proposal is parked and the owner approves it.
+    """
+    started = time.monotonic()
+    deadline = started + IMPROVE_MAX_MINUTES * 60
+    floor = started + IMPROVE_MIN_MINUTES * 60
+    tried, notes, approved = [], [], None
+    log.info("self-improve: %s run started (limit %s-%s min, quiet hour %02d:00)",
+             kind, IMPROVE_MIN_MINUTES, IMPROVE_MAX_MINUTES, _quietest_hour())
+    for rnd in range(IMPROVE_MAX_ROUNDS):
+        if time.monotonic() > deadline:
+            notes.append("stopped at the time limit")
+            break
+        topic = _improve_pick_topic(tried)
+        if not topic:
+            notes.append("no recorded failure left to work on")
+            break
+        tried.append(topic)
+        ok, out = await _improve_panel(0, topic, deadline)
+        if ok:
+            approved = out
+            notes.append(f"{topic}: proposal {out} passed both reviews")
+            break
+        notes.append(f"{topic}: {str(out)[:200]}")
+        # Keep the window open: a run that answers in 40 seconds is not a deep look.
+        left = deadline - time.monotonic()
+        if rnd + 1 < IMPROVE_MAX_ROUNDS and time.monotonic() < floor and left > 60:
+            pause = min(IMPROVE_ROUND_PAUSE, floor - time.monotonic(), left - 30)
+            if pause > 0:
+                await asyncio.sleep(pause)
+    elapsed = (time.monotonic() - started) / 60.0
+    result = {"kind": kind, "minutes": round(elapsed, 1), "tried": tried,
+              "proposal": approved, "notes": notes}
+    _improve_mark(kind)
+    log.info("self-improve: %s run finished in %.1f min (proposal=%s)",
+             kind, elapsed, approved or "none")
+    await _improve_report(bot, result)
+    return result
+
+
+async def _improve_report(bot, result: dict) -> None:
+    """Tell the owner what the run found - one message, no noise when there is nothing."""
+    if not OWNER_IDS:
+        return
+    lines = [f"🧠 Self-improvement ({result.get('kind')}) finished in "
+             f"{result.get('minutes')} min."]
+    pid = result.get("proposal")
+    if pid and pid in _PROPOSALS:
+        prop = _PROPOSALS[pid]
+        lines += ["", f"Proposal `{pid}` — {prop.get('file')}: {prop.get('why')}",
+                  "```diff", _diff_preview(prop.get("old", ""), prop.get("new", ""), 900),
+                  "```", "", "Reviews: " + " | ".join(prop.get("votes") or [])]
+        kb = InlineKeyboardMarkup([[
+            InlineKeyboardButton("✅ Apply & commit", callback_data=f"imp_ok:{pid}"),
+            InlineKeyboardButton("❌ Reject", callback_data=f"imp_no:{pid}"),
+        ]])
+        body = "\n".join(lines)
+    else:
+        lines += ["", "Nothing was proposed. What it looked at:"]
+        lines += ["• " + n[:160] for n in (result.get("notes") or [])[:6]] or ["• (nothing)"]
+        kb = None
+        body = "\n".join(lines)
+    for oid in list(OWNER_IDS)[:2]:
+        try:
+            await bot.send_message(chat_id=oid, text=body[:3800],
+                                   parse_mode="Markdown" if kb else None, reply_markup=kb)
+        except Exception as e:  # noqa: BLE001
+            log.info("self-improve report not delivered: %s", str(e)[:100])
+
+
+async def _improve_loop(bot) -> None:
+    """Check the schedule every IMPROVE_CHECK_EVERY seconds. The schedule decides, not a word."""
+    await asyncio.sleep(90)                     # let the bot settle after a deploy
+    while True:
+        try:
+            _traffic_flush()
+            due, why = _improve_due()
+            if due:
+                if _last_msg_age_min() < IMPROVE_QUIET_MIN:
+                    log.info("self-improve: %s is due but the chat is active - waiting", due)
+                elif not GITHUB_REPO and not SELF_IMPROVE_DRY_RUN:
+                    log.info("self-improve: due, but no repo/credential is configured")
+                else:
+                    await _improve_session(bot, due)
+            else:
+                log.debug("self-improve: not now (%s)", why)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            log.warning("self-improve loop error: %s", str(e)[:150])
+        try:
+            await asyncio.sleep(IMPROVE_CHECK_EVERY)
+        except asyncio.CancelledError:
+            raise
+
+
 async def cmd_improve(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
     """Owner-only: propose one change to the bot's own source, or switch the feature on/off."""
     global SELF_IMPROVE
@@ -13920,7 +14227,10 @@ async def cmd_improve(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
         await u.message.reply_text(
             "Self-improvement is off.\n\n"
             "Quick: /improve on   (this run only)\n"
-            "Permanent: set SELF_IMPROVE=true in Render → Environment, then redeploy.")
+            "Permanent: set SELF_IMPROVE=true in Render → Environment, then redeploy.\n\n"
+            "When it is on it runs BY ITSELF on a fixed schedule - " + _improve_next_text()
+            + " - and asks you to approve each change. This command is only the manual "
+              "override.")
         return
 
     topic = " ".join(c.args).strip() if c.args else ""
@@ -13969,6 +14279,12 @@ async def cmd_brain(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
              "",
              "*Can:* edit one allowlisted file, one hunk, after your approval.",
              "*Cannot:* create a repo, delete, rename, touch .env or any other repo.",
+             "",
+             f"*Runs by itself:* {'yes' if (SELF_IMPROVE and IMPROVE_AUTO) else 'no'} — "
+             + _improve_next_text(),
+             f"*One run:* {IMPROVE_MIN_MINUTES}-{IMPROVE_MAX_MINUTES} min, up to "
+             f"{IMPROVE_MAX_ROUNDS} topics, 3-model panel (propose / critic / verify).",
+             "*Never runs:* on a keyword, at a random time, or while the chat is active.",
              "",
              f"*Pending proposals:* {len(_PROPOSALS)}"]
 
@@ -14029,15 +14345,11 @@ async def _improve_button(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
     await q.edit_message_text(("✅ " if ok else "⚠️ ") + msg[:3500])
 
 
-# ============================ PART 18: TELEGRAM CHANNELS ============================
-# Lab is the source; Feed and Club are the destinations.
-#
-# A bot CANNOT see channel subscribers joining - the Bot API delivers no per-subscriber join
-# event for channels - so a per-join message in a channel is impossible, not unimplemented.
-# What a bot DOES receive is `channel_post`, and that is what makes this pipeline possible.
-#
-# The AI is never pointed at a channel post as a conversation: on_message() returns early
-# for chat.type == "channel" (see the guard there). Only this section touches channels.
+# ============================ PART 18: TELEGRAM CHANNELS ============================ Lab
+# is the source; Feed and Club are the destinations. A bot CANNOT see channel subscribers
+# joining - the Bot API delivers no per-subscriber join event for channels - so a per-join
+# message in a channel is impossible, not unimplemented. What a bot DOES receive is
+# `channel_post`, and that is what makes this pipeline possible.
 _CH_SEEN: dict = {}            # Lab message_id -> epoch, so one post is never posted twice
 _CH_SEEN_MAX = 200
 _CHANNEL_HEALTH: list = []     # filled at boot: can the bot actually post where it is told to
@@ -14704,10 +15016,9 @@ def _build_app() -> Application:
 
 
 # ---- Attribution -------------------------------------------------------------------------
-# Three values in three different places, plus a digest over all of them. Deleting the header
-# comment alone no longer disables the check (the constants are still compared), and editing
-# any one of them breaks the digest. This is deterrence, not security: the source is readable,
-# so someone determined can still strip all of it - see the note in _verify_notice().
+# Three values in three different places, plus a digest over all of them. This is
+# deterrence, not security: the source is readable, so someone determined can still strip
+# all of it - see the note in _verify_notice().
 __author__ = "Deepak Danodia"
 __copyright__ = "Copyright (c) 2026 Deepak Danodia"
 __license__ = "MIT"

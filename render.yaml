@@ -1,3 +1,4 @@
+# Avenor AI — MIT licensed. Copyright (c) 2026 Deepak Danodia.
 services:
   - type: web
     name: avenor-ai

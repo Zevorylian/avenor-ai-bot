@@ -81,6 +81,19 @@ restart or a redeploy can wipe the store entirely. That is not a privacy feature
 limitation, and it means your reminders can vanish without warning. It also means that when the
 service stops, the data stops with it.
 
+**The backup copy.** So that a redeploy does not erase everyone's memory, the same store is also
+written to one row of a Postgres database (Supabase, or whatever `SUPABASE_DB_URL` points at). It is
+the same data as the table above — nothing extra is added there. It is written only when the store
+actually changed, at most once every five minutes, and the copy is capped at about 1 MB: the pending
+delete queue and the oldest notes are dropped first, and if it still does not fit, nothing is written
+and the operator is warned rather than your records being thinned. Leaving `SUPABASE_DB_URL` empty
+means no backup copy at all.
+
+**Files are never stored.** Not in the JSON file, not in the backup. What you send is processed in
+memory to answer you and then dropped; a file the bot builds lives in memory until it is sent. What
+the bot remembers *about* you is a short note (300 characters at most) or the compacted profile —
+never a document, never a photo, never a transcript.
+
 ## 4. Groups: messages from people who never messaged the bot
 
 This part matters and most bots leave it out.
@@ -177,8 +190,17 @@ nager.at and a public dictionary API.
 
 When you share a link, the page is fetched so the bot can read it. For social posts and code
 hosting, the platform's own public endpoints are used instead of the page — X/Twitter (via
-fxtwitter), Reddit, Mastodon, Bluesky, TikTok, public Telegram channels, YouTube and GitHub —
-called without any account of yours.
+fxtwitter, a community mirror), Instagram (its public embed page), Mastodon, Bluesky, TikTok,
+public Telegram channels, YouTube, Vimeo, SoundCloud, Spotify, Pinterest and GitHub — called
+without any account of yours. TikTok, X, Instagram, Facebook and Twitch posts may also be read
+through **yt-dlp**, a program that runs on this server and talks to the platform itself; it is not
+an extra company in the chain. Reddit can no longer be read this way: since May 2026 it refuses
+unauthenticated server access, so the bot tells you that instead of guessing what the post said.
+
+**What self-improvement sends.** When the bot reviews its own behaviour, the models receive the
+source code it is considering changing and its own failure notes — never your messages. Those notes
+are redacted (emails, phone numbers, usernames and long numbers are removed), carry no chat ID, and
+are capped at a few hundred lines.
 
 **This deployment runs on the free tier of the Gemini API — read this one.** Google's Gemini API
 Additional Terms draw a hard line between paid and unpaid use. On **unpaid** quota, Google uses the
@@ -322,3 +344,7 @@ list:
 **contact.officialdeepak@gmail.com**
 
 One person reads this inbox. Write in English or Hindi, whichever you prefer.
+
+---
+
+Copyright (c) 2026 Deepak Danodia. MIT licensed — see `LICENSE`.
