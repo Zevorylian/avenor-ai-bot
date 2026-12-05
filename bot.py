@@ -13310,8 +13310,9 @@ else:
     SELF_IMPROVE = False        # filled in below, once the credential vars are read
 _SELF_IMPROVE_AUTO = _SELF_IMPROVE_ENV == ""
 GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
-GITHUB_REPO = os.environ.get("GITHUB_REPO",
-                             "Zevorylian/avenor-ai-telegram-bot").strip()
+# The repo this file lives in. The old default was the pre-rename name, so every commit
+# went through a 301 redirect (and a repo that no longer exists would 404 silently).
+GITHUB_REPO = os.environ.get("GITHUB_REPO", "Zevorylian/avenor-ai-bot").strip()
 # A proposal is approved by the owner, but "approved" must not mean "live". Committing to the
 # deployed branch with autoDeploy on made one click equal a production release, which is what
 # the independent audit called critical. The default is a branch; main is an explicit opt-in.
