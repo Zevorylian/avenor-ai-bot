@@ -682,10 +682,6 @@ def del_reminder(user_id, rid) -> bool:
     return True
 
 
-def count_reminders(user_id) -> int:
-    return len(list_reminders(user_id))
-
-
 def user_basic(user_id) -> str:
     """Short public line for a normal user: name, ID, and when they joined."""
     with _LOCK:
@@ -722,13 +718,6 @@ def all_chats() -> list:
                for cid, c in _DATA["chats"].items()]
         out.sort(key=lambda x: -(x.get("msgs") or 0))
         return out
-
-
-def top_ai(user_id) -> str:
-    ai = (get_user(user_id).get("ai") or {})
-    if not ai:
-        return ""
-    return max(ai.items(), key=lambda kv: kv[1])[0]
 
 
 def remember_chat(chat, lang=None, chat_type=None) -> None:
@@ -852,14 +841,6 @@ def get_user(user_id) -> dict:
     with _LOCK:
         load()
         return _DATA["users"].get(str(user_id), {}) or {}
-
-
-def all_notes(user_id) -> list:
-    """The stored facts about a user (used to personalise proactive messages)."""
-    with _LOCK:
-        load()
-        u = _DATA["users"].get(str(user_id)) or {}
-        return list(u.get("likes") or [])
 
 
 def stats() -> dict:

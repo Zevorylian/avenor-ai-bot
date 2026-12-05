@@ -342,6 +342,36 @@ _DEEP = re.compile(
 _BOOK_WANT = re.compile(
     r"\b(?:book|books|kitaab|kitab|novel|ebook|e-book|gutenberg|"
     r"padhne\s+ke\s+liye|read(?:ing)?\s+(?:a|the|this)\s+book)\b", re.I)
+# "mujhe Atomic Habits chahiye" has no book word in it, so PACK_BOOKS never loaded and the
+# model had no instruction to emit [book: ...]. Title case is the signal; this is NOT
+# case-insensitive on purpose, and the caller skips it for a plain build request.
+_BOOK_TITLE = re.compile(
+    r"\b[A-Z][\w'\u2019-]+(?:\s+[A-Z][\w'\u2019-]+){0,4}\s+"
+    r"(?:chahiye|chaiye|do|dedo|de\s*do|bhejo|bhej\s*do|send|download|padhni\s+hai|"
+    r"padhna\s+hai|padhne\s+hai)\b")
+_TITLE_STOP = {
+    "pdf", "doc", "docx", "ppt", "pptx", "xls", "xlsx", "csv", "html", "md", "txt",
+    "json", "zip", "png", "jpg", "image", "photo", "notes", "note", "report", "file",
+    "document", "plan", "resume", "letter", "essay", "list", "summary", "code",
+    "script", "page", "site", "website", "app", "table", "chart", "email", "message",
+    "answer", "question", "homework", "assignment", "project", "invoice", "quotation",
+}
+
+
+def _wants_book(text: str) -> bool:
+    """Explicit book word, or a Title-Case title with a request verb. Pure."""
+    t = text or ""
+    if _BOOK_WANT.search(t):
+        return True
+    for m in _BOOK_TITLE.finditer(t):
+        low = m.group(0).rsplit(" ", 1)[0].strip().lower()
+        words = low.split()
+        if low in _TITLE_STOP or (words and words[-1] in _TITLE_STOP):
+            continue
+        if len(low.replace(" ", "")) < 4:
+            continue
+        return True
+    return False
 
 _RESEARCH = re.compile(
     r"\b(?:price|rate|bhav|bhaav|keemat|daam|kitna\s+chal\s+raha|"
@@ -395,7 +425,7 @@ def pick_packs(text: str) -> list[str]:
         # Humour outranks everything: a joke answered as a task is the worst failure
         # this bot has, and it is the one users screenshot.
         add("humour")
-    if _BOOK_WANT.search(t):
+    if _wants_book(t) and not (_FILE.search(t) and _BUILD_VERB.search(t)):
         add("books")
     if _CAPS.search(t):
         add("caps")

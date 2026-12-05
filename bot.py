@@ -375,7 +375,12 @@ _LEVEL_IN_USE: dict = {}                  # requested level -> level the models 
 _TURN_ID = 0
 _ACTION_TURN: dict = {}       # (chat_id, kind) -> the turn id that was granted
 
-TURN_MAX_CALLS = max(1, int(os.environ.get("TURN_MAX_CALLS", "8") or "8"))
+# One turn may need: a spec call, the answer, up to 3 search rounds, up to 2 repair attempts,
+# a fatten pass, a polish pass and a missing-format top-up - ~10 calls for a single file.
+# At 8 the LAST steps of that pipeline were refused with BUSY_MSG, which is why a 3-format
+# request came back with the files half-built. 14 covers the real worst case and still bounds
+# a runaway turn (the 90 s wall clock is the second guard).
+TURN_MAX_CALLS = max(1, int(os.environ.get("TURN_MAX_CALLS", "14") or "14"))
 TURN_BUDGET = float(os.environ.get("TURN_BUDGET", "90") or "90")   # seconds, wall clock
 _TURN: dict = {}       # chat_id -> [calls_used, deadline_monotonic]
 
@@ -2246,6 +2251,43 @@ _BOOK_TAG_RE = re.compile(r"\[\s*book\s*:\s*([^\]\n]{2,120})\]", re.I)
 _BOOK_WANT_RE = re.compile(
     r"\b(?:book|books|kitaab|kitab|novel|ebook|e-book|gutenberg|"
     r"padhne\s+ke\s+liye|read(?:ing)?\s+(?:a|the|this)\s+book)\b", re.I)
+
+# People ask for a book by its NAME, not by the word "book": "mujhe Atomic Habits chahiye"
+# carried no trigger at all, so the whole book path never ran. Title case is the signal, so
+# this pattern is deliberately NOT case-insensitive (re.I would make [A-Z] match anything),
+# and a small blocklist keeps formats and document nouns out ("PDF bhejo" is a file, not a
+# book). The caller also skips this when the message is a plain file request.
+_BOOK_TITLE_RE = re.compile(
+    r"\b[A-Z][\w'\u2019-]+(?:\s+[A-Z][\w'\u2019-]+){0,4}\s+"
+    r"(?:chahiye|chaiye|do|dedo|de\s*do|bhejo|bhej\s*do|send|download|padhni\s+hai|"
+    r"padhna\s+hai|padhne\s+hai)\b")
+# Not a book title, even when it is capitalised and followed by "bhejo"/"do".
+_TITLE_STOP = {
+    "pdf", "doc", "docx", "ppt", "pptx", "xls", "xlsx", "csv", "html", "md", "txt",
+    "json", "zip", "png", "jpg", "image", "photo", "notes", "note", "report", "file",
+    "document", "plan", "resume", "letter", "essay", "list", "summary", "code",
+    "script", "page", "site", "website", "app", "table", "chart", "email", "message",
+    "answer", "question", "homework", "assignment", "project", "invoice", "quotation",
+}
+
+
+def _book_wanted(text: str) -> bool:
+    """Does this message ask for a BOOK? Pure. Either an explicit book word, or a
+    Title-Case title followed by a request verb."""
+    t = text or ""
+    if _BOOK_WANT_RE.search(t):
+        return True
+    for m in _BOOK_TITLE_RE.finditer(t):
+        title = m.group(0).rsplit(" ", 1)[0].strip()
+        low = title.lower().strip()
+        # "Physics Notes bhejo" is a file request, not a book: the LAST word decides.
+        words = low.split()
+        if low in _TITLE_STOP or (words and words[-1] in _TITLE_STOP):
+            continue
+        if len(low.replace(" ", "")) < 4:
+            continue                     # "AI do" / "UPI do" is not a book
+        return True
+    return False
 _BOOK_STOP = {"book", "books", "kitaab", "kitab", "novel", "ebook", "e-book", "pdf", "epub",
               "mujhe", "muje", "mera", "meri", "chahiye", "chaiye", "do", "de", "bhejo",
               "bhej", "kar", "karo", "dedo", "please", "plz", "ka", "ki", "ke", "the",
@@ -2666,16 +2708,18 @@ async def _book_download(book: dict, want_pdf: bool = False) -> tuple:
     url, ext = _book_pick_file(book, want_pdf)
     if not url:
         return "", b"", "no downloadable format"
-    try:
-        r = await HTTP.get(url, timeout=25, headers={"User-Agent": _UA_WEB},
-                           follow_redirects=True)
-        if r.status_code != 200 or not r.content:
-            return "", b"", f"HTTP {r.status_code}"
-        data = r.content
-        if len(data) > BOOK_MAX_BYTES:
-            return "", b"", "too large"
-    except Exception as e:  # noqa: BLE001
-        return "", b"", str(e)[:80]
+    # Bounded, SSRF-guarded and streamed, like every other fetch. The old code read the WHOLE
+    # response into memory and only then compared it with BOOK_MAX_BYTES, so one oversized
+    # archive.org item could exhaust a small instance before the size check ever ran.
+    r = await _fetch(url, headers={"User-Agent": _UA_WEB}, timeout=25, attempts=2,
+                     deadline=60, max_bytes=BOOK_MAX_BYTES)
+    if r is None:
+        return "", b"", "could not fetch"
+    if r.status_code != 200 or not r.content:
+        return "", b"", f"HTTP {r.status_code}"
+    data = r.content
+    if len(data) >= BOOK_MAX_BYTES:
+        return "", b"", "too large"
     name = _safe_book_name(book.get("title") or "book",
                            _book_author(book).split(",")[0])
 
@@ -3694,6 +3738,12 @@ _PRICE_SYMBOL_RE = re.compile(r"[₹$€£¥]\s*\d|\d\s*(?:₹|rs\.?|inr|usd|\$)
 _QUESTION_RE = re.compile(
     r"\?|\b(kya|kaun|kab|konsa|kaunsa|kitna|kitne|kaise|kahan|batao|bata\s*do|hai|hain|"
     r"hoga|hogi|bataiye)\b"
+    # English question words. Their ABSENCE is why "who is the CEO of OpenAI" was never
+    # looked up: _needs_live() requires this regex, and it only knew Hinglish/Devanagari
+    # words plus a literal '?'. A plain English question without a question mark matched
+    # nothing, so the bot answered a "who runs X today" from training data.
+    r"|\b(what|who|whom|whose|when|where|which|why|how|is|are|was|were|do|does|did|"
+    r"can|could|should|would|will|tell\s+me)\b"
     r"|(?:क्या|कौन|कब|कैसे|कहाँ|कहां|कितना|कितने|बताओ|बताइए|है|हैं|होगा|होगी|"
     r"কি|কী|কবে|কত|என்ன|எப்போது|எவ்வளவு|ఏమి|ఎప్పుడు|ఎంత|काय|कधी|किती)",
     re.I)
@@ -3707,8 +3757,21 @@ _FRESH_Q_RE = re.compile(
     r"\b(top|best|sabse|behtar|latest|newest|current|abhi|aaj|kab|kaun|konsa|kaunsa|"
     r"winner|champion|ranking|rank|model|version|release|update|tyohar|festival|holiday|"
     r"chutti|tarikh|election|result|score|price|rate|news|khabar|launch|announce)\b"
+    # Who HOLDS a role changes without warning, and this list had no role words at all -
+    # "who is the CEO of OpenAI" carried no freshness noun, so it was answered from stale
+    # training data. Deliberately narrow: "head" only as "head of", "chief" only with a
+    # following word, so "headache" and "chief guest" jokes do not trigger a lookup.
+    r"|\b(ceo|cfo|cto|coo|founder|co-?founder|chairman|chairperson|president|"
+    r"prime\s+minister|minister|governor|head\s+of|chief\s+\w+|chief)\b"
+    r"|\b(worth|net\s+worth|valuation|market\s+cap|review|reviews|comparison|vs)\b"
     r"|(?:सबसे|सर्वश्रेष्ठ|नया|नई|नवीनतम|त्योहार|छुट्टी|तारीख|चुनाव|विजेता|रैंकिंग|संस्करण|"
-    r"अपडेट|जारी|घोषणा)", re.I)
+    r"अपडेट|जारी|घोषणा|सीईओ|अध्यक्ष|प्रधानमंत्री|मंत्री|संस्थापक)", re.I)
+
+# A ranking/superlative is a freshness signal on its OWN: "best laptop under 50000" is a
+# question even with no question word and no '?'. Before this it got no lookup at all.
+_RANK_RE = re.compile(
+    r"\b(?:best|top\s*\d*|cheapest|latest|newest|most\s+popular|sabse|behtar|"
+    r"recommend\w*|suggest\w*)\b", re.I)
 
 
 def _needs_live(text: str) -> bool:
@@ -3722,6 +3785,10 @@ def _needs_live(text: str) -> bool:
     if not text:
         return False
     if _LIVE_HINT_RE.search(text) or _PRICE_SYMBOL_RE.search(text):
+        return True
+    # A superlative with a number is a ranking question even with no question word and no
+    # '?' ("best laptop under 50000", "top 5 AI tools 2026"). Before this it got no lookup.
+    if _RANK_RE.search(text) and re.search(r"\d", text):
         return True
     return bool(_FRESH_Q_RE.search(text) and _QUESTION_RE.search(text))
 
@@ -3770,11 +3837,17 @@ MAX_FILE_BYTES = int(os.environ.get("MAX_FILE_BYTES", str(20 * 1024 * 1024))
                      or str(20 * 1024 * 1024))
 
 
-def action_allowed(chat_id: int, kind: str) -> bool:
+def action_allowed(chat_id: int, kind: str, query: str = "") -> bool:
     """Rate-limit an autonomous action so the bot can never hammer a free quota.
 
     Budgets are PER CHAT and per kind (see ACTION_LIMITS), so a busy bot with many users
     still gives each chat its own allowance instead of one shared bucket.
+
+    `query` matters for kind="search". The cooldown used to be per CHAT, so a second,
+    DIFFERENT question asked inside 10 seconds got no lookup at all - and the model's own
+    [search: ...] request was dropped on the same rule, silently, with nothing said to the
+    person. A new query is now paced on its own; the DAILY cap is still per chat, which is
+    what actually protects the quota.
     """
     cool, cap = ACTION_LIMITS.get(kind, (ACTION_COOLDOWN, ACTION_DAILY_CAP))
     key = (chat_id, kind)
@@ -3783,16 +3856,18 @@ def action_allowed(chat_id: int, kind: str) -> bool:
     if _ACTION_TURN.get(key) == _turn_id(chat_id):
         return True
     now = time.time()
-    if now - _ACTION_LAST.get((chat_id, kind), 0.0) < cool:
+    q = (query or "").strip().lower()[:120]
+    cool_key = (chat_id, kind, q) if (kind == "search" and q) else key
+    if now - _ACTION_LAST.get(cool_key, 0.0) < cool:
         return False
     day = now_local().strftime("%Y-%m-%d")
-    d, n = _ACTION_DAY.get((chat_id, kind), (day, 0))
+    d, n = _ACTION_DAY.get(key, (day, 0))
     if d != day:
         d, n = day, 0
     if cap and n >= cap:
         return False
-    _ACTION_DAY[(chat_id, kind)] = (d, n + 1)
-    _ACTION_LAST[(chat_id, kind)] = now
+    _ACTION_DAY[key] = (d, n + 1)
+    _ACTION_LAST[cool_key] = now
     _ACTION_TURN[key] = _turn_id(chat_id)
     return True
 
@@ -6525,7 +6600,8 @@ async def _live_fallback(text: str, chat_id: int, pre: str = "", lang: str = "hi
         return ""
     live = pre or ""
     if not live:
-        if not (RESEARCH_ENABLED and text and action_allowed(chat_id, "search")):
+        if not (RESEARCH_ENABLED and text
+                and action_allowed(chat_id, "search", text[:160])):
             return ""
         try:
             live = await free_web_search(text[:160], RESEARCH_RESULTS)
@@ -6678,7 +6754,7 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
         _turn_begin(chat_id)      # cap the model calls this ONE message may spend
         stop_evt = asyncio.Event()
         typing_task = asyncio.create_task(_typing_loop(c.bot, chat_id, stop_evt))
-        progress = _Progress(c.bot, chat_id, _progress_text(lang, text))
+        progress = _Progress(c.bot, chat_id, _progress_text(text))
         await progress.arm()
         reacted = False
         try:
@@ -6824,7 +6900,7 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
                              text[:50], len(_ref))
             if (RESEARCH_ENABLED and not media and text and len(text) > 4
                     and not _humour          # a joke is never fact-checked
-                    and _needs_live(text) and action_allowed(chat_id, "search")):
+                    and _needs_live(text) and action_allowed(chat_id, "search", text[:160])):
                 await _kick_typing(c.bot, chat_id)
                 progress.set_stage("Searching")
                 pre_research = _untrusted(await free_web_search(text[:160], RESEARCH_RESULTS))
@@ -6867,7 +6943,9 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
                     # The model asked for a lookup inside a joke turn: ignore it.
                     log.info("humour turn - ignoring a [search:] request")
                     break
-                if not (RESEARCH_ENABLED and q and action_allowed(chat_id, "search")):
+                if not (RESEARCH_ENABLED and q and action_allowed(chat_id, "search", q)):
+                    log.info("research for %r not run - search budget/cooldown for chat %s",
+                             q[:60], chat_id)
                     break
                 await _kick_typing(c.bot, chat_id)
                 progress.set_stage("Searching")
@@ -6899,7 +6977,7 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
             if (RESEARCH_ENABLED and text and _NO_ACCESS_RE.search(ans or "")):
                 _lesson("denied_capability", ans, chat_id)
                 r2 = pre_research
-                if not r2 and action_allowed(chat_id, "search"):
+                if not r2 and action_allowed(chat_id, "search", text[:160]):
                     r2 = _untrusted(await free_web_search(text[:160], RESEARCH_RESULTS))
                 if r2:
                     log.info("answer claimed no live access - retrying with the live data")
@@ -6989,7 +7067,7 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
                         # The model tried to write the book itself. A real file beats a
                         # fabricated one, so its invented "book" is dropped here.
                         ans = _FILE_BLOCK_RE.sub("", ans or "").strip()
-                elif (_BOOK_WANT_RE.search(text or "")
+                elif (_book_wanted(text or "")
                       and "[file:" not in (ans or "").lower()
                       and not _file_requested(text or "")):
                     _bq = _book_query(text or "")
@@ -7896,6 +7974,26 @@ async def _cleanup_loop() -> None:
             log.warning("cleanup failed: %s", e)
 
 
+# ---- Memory flush ----------------------------------------------------------------------
+# memory.save() only DEBOUNCES: inside MEMORY_SAVE_DEBOUNCE it returns without writing and
+# without scheduling anything, so the dirty store waited for the next save() call or for the
+# hourly cleanup. A free Render service is stopped with SIGKILL on spin-down, so up to an hour
+# of notes and reminders could vanish. This bounds the loss to MEMORY_FLUSH_EVERY seconds.
+MEMORY_FLUSH_EVERY = max(30.0, float(os.environ.get("MEMORY_FLUSH_EVERY", "120") or "120"))
+
+
+async def _memory_flush_loop() -> None:
+    """Write the memory store on a short timer, whatever else is happening."""
+    while True:
+        await asyncio.sleep(MEMORY_FLUSH_EVERY)
+        if MEM is None:
+            continue
+        try:
+            await asyncio.to_thread(MEM.flush)
+        except Exception as e:  # noqa: BLE001
+            log.warning("memory flush failed: %s", str(e)[:120])
+
+
 # ---- Reminder delivery ----------------------------------------------------------------
 REMINDER_CHECK = float(os.environ.get("REMINDER_CHECK", "30") or "30")
 # A failed reminder is retried with exponential backoff this many times before giving up.
@@ -8401,7 +8499,6 @@ class _Progress:
         for _ in range(PROGRESS_MAX_TICKS * 8):
             try:
                 await asyncio.wait_for(self._changed.wait(), timeout=DRAFT_KEEPALIVE)
-                self._changed.clear()
             except asyncio.TimeoutError:
                 pass
             except asyncio.CancelledError:
@@ -8409,14 +8506,25 @@ class _Progress:
             if self._cleared or self._handed:
                 return
             now = time.monotonic()
-            if now - last_at < DRAFT_EVERY:      # never burst past ~1 frame/s
-                continue
+            if now - last_at < DRAFT_EVERY:
+                # Inside the 1-frame/s floor. WAIT OUT the remainder instead of dropping the
+                # change: clearing the event here swallowed a stage that arrived less than a
+                # second after the previous frame (Thinking -> Searching was lost).
+                try:
+                    await asyncio.sleep(DRAFT_EVERY - (now - last_at))
+                except asyncio.CancelledError:
+                    return
+                if self._cleared or self._handed:
+                    return
+                now = time.monotonic()
             frame = self._frame()
             if frame == last_frame and now - last_at < DRAFT_KEEPALIVE:
+                self._changed.clear()        # nothing new to say yet
                 continue
             if not await self._draft(self.text):
                 return
             last_frame, last_at = frame, now
+            self._changed.clear()
 
     async def _delete_now(self) -> None:
         if self._msg is None:
@@ -8501,10 +8609,6 @@ PROGRESS_STAGES = ("Thinking", "Searching", "Reading", "Writing")
 PROGRESS_MAX_TICKS = 40        # ~3 minutes of keepalive, then stop
 
 
-_BOOK_INTENT_RE = re.compile(
-    r"\b(?:book|books|kitaab|kitab|novel|ebook|e-book|gutenberg|audiobook)\b", re.I)
-
-
 def _progress_stage(text: str) -> str:
     """Which stage this turn is in, from the message alone. Pure.
 
@@ -8514,7 +8618,7 @@ def _progress_stage(text: str) -> str:
     t = text or ""
     # NOT _book_query(): that returns the leftover words, so it is truthy for any sentence
     # with two real words in it - "hello" would have counted as a book request.
-    if _file_requested(t) or _image_requested(t) or _BOOK_INTENT_RE.search(t):
+    if _file_requested(t) or _image_requested(t) or _book_wanted(t):
         return "Writing"
     if _URL_MSG_RE.search(t):
         return "Reading"
@@ -8523,8 +8627,13 @@ def _progress_stage(text: str) -> str:
     return "Thinking"
 
 
-def _progress_text(lang: str, text: str) -> str:
-    """The first frame of the bubble: the stage name and no dots yet."""
+def _progress_text(text: str) -> str:
+    """The first frame of the bubble: the stage name and no dots yet.
+
+    `lang` used to be a parameter here and was never read - the stage word is one English
+    word by design (Thinking / Searching / Reading / Writing), so there is nothing to
+    translate.
+    """
     return _progress_stage(text)
 
 
@@ -8546,12 +8655,17 @@ class _Fetched:
 
 
 async def _fetch(url: str, *, headers=None, params=None, timeout: float = 12, attempts: int = 3,
-                 deadline: float = 22, retry_blocked: bool = False):
+                 deadline: float = 22, retry_blocked: bool = False, max_bytes: int = 0):
     """GET with an SSRF guard, a body-size cap, pacing, backoff, jitter and a host breaker.
 
     Returns a _Fetched (bounded body), or None. Redirects are followed MANUALLY (max 3) and
     every hop is re-validated, because an allowed URL can redirect to a private address.
+
+    `max_bytes` raises the per-response cap for the one caller that legitimately needs more
+    than a web page - a book download (BOOK_MAX_BYTES). It is still a STREAMING cap: the body
+    is cut while it arrives, never after it is all in memory.
     """
+    cap = max_bytes if max_bytes and max_bytes > 0 else MAX_FETCH_BYTES
     if not _url_is_public(url):
         log.debug("fetch: refused a non-public URL %s", (url or "")[:60])
         return None
@@ -8579,7 +8693,7 @@ async def _fetch(url: str, *, headers=None, params=None, timeout: float = 12, at
                             total, chunks = 0, []
                             async for chunk in resp.aiter_bytes():
                                 total += len(chunk)
-                                if total > MAX_FETCH_BYTES:
+                                if total > cap:
                                     log.warning("fetch: body cap hit for %s (%s+ bytes)",
                                                 host, total)
                                     break
@@ -8591,7 +8705,7 @@ async def _fetch(url: str, *, headers=None, params=None, timeout: float = 12, at
                                           timeout=timeout, follow_redirects=False)
                     status = resp.status_code
                     rheaders = {k.lower(): v for k, v in (getattr(resp, "headers", {}) or {}).items()}
-                    body = (getattr(resp, "text", "") or "").encode("utf-8", "ignore")[:MAX_FETCH_BYTES]
+                    body = (getattr(resp, "text", "") or "").encode("utf-8", "ignore")[:cap]
             except Exception as e:  # noqa: BLE001
                 _breaker_record(host, False)
                 if attempt + 1 < attempts:
@@ -11773,6 +11887,7 @@ async def _post_init(app) -> None:
     except Exception as e:  # noqa: BLE001
         log.debug("could not read the bot username: %s", e)
     app.create_task(_cleanup_loop())
+    app.create_task(_memory_flush_loop())              # bounds memory loss to ~2 minutes
     app.create_task(_channel_nudge_loop(app.bot))      # no-op unless CHANNEL_NUDGE_ON
     app.create_task(_channels_health_task(app.bot))    # says out loud if posting is blocked
     app.create_task(_channel_delete_loop(app.bot))     # removes temporary channel posts
