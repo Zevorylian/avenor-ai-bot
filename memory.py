@@ -148,6 +148,84 @@ def _remote_write(payload: str) -> bool:
             pass
 
 
+def _db_parts() -> dict:
+    """Host/port/db from the connection string - never the password. Pure, never raises."""
+    out = {"host": "", "port": "", "db": "", "user_set": False, "looks_direct": False}
+    try:
+        import urllib.parse as _up
+        p = _up.urlparse(DB_URL)
+        out["host"] = p.hostname or ""
+        out["port"] = str(p.port or "")
+        out["db"] = (p.path or "").lstrip("/")
+        out["user_set"] = bool(p.username)
+        h = out["host"]
+        # Supabase's DIRECT host is IPv6-only; from a normal hosting container it refuses.
+        # The pooler host (…pooler.supabase.com) is the one that works.
+        out["looks_direct"] = h.startswith("db.") and h.endswith(".supabase.co")
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+def db_check() -> dict:
+    """A REAL connection test for /db: connect, read, and report the exact error.
+
+    "Is Supabase working?" cannot be answered by reading the config - the answer lives in
+    whether a connection opens and the row is readable. Everything here is caught; the
+    connection string is never returned, only host/port.
+    """
+    out = {"enabled": bool(DB_URL), "table": REMOTE_TABLE,
+           "driver": "", "connected": False, "rows": 0, "updated_at": "", "error": ""}
+    out.update(_db_parts())
+    if not DB_URL:
+        out["error"] = "SUPABASE_DB_URL / DATABASE_URL is empty"
+        return out
+    try:
+        import psycopg  # noqa: PLC0415
+        out["driver"] = "psycopg3 " + str(getattr(psycopg, "__version__", "")).strip()
+    except Exception:  # noqa: BLE001
+        try:
+            import psycopg2  # noqa: PLC0415
+            out["driver"] = "psycopg2 " + str(getattr(psycopg2, "__version__", "")).strip()
+        except Exception:  # noqa: BLE001
+            out["error"] = "no postgres driver installed (pip install 'psycopg[binary]')"
+            return out
+    conn = _pg()
+    if conn is None:
+        out["error"] = "connection refused - see the log line above"
+        return out
+    out["connected"] = True
+    try:
+        with conn, conn.cursor() as cur:
+            cur.execute("select count(*), max(updated_at)::text from %s" % REMOTE_TABLE)
+            row = cur.fetchone()
+            out["rows"] = int(row[0] or 0)
+            out["updated_at"] = row[1] or ""
+    except Exception as e:  # noqa: BLE001
+        out["error"] = f"connected, but the table is not readable: {str(e)[:140]}"
+    finally:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+    _REMOTE_OK[0] = out["connected"] and not out["error"]
+    return out
+
+
+def db_line() -> str:
+    """One line for /diag and the boot log."""
+    d = db_check()
+    if not d["enabled"]:
+        return "off (no SUPABASE_DB_URL)"
+    where = f"{d['host']}:{d['port'] or '?'}/{d['db'] or '?'}"
+    if d["error"]:
+        return f"FAILED - {where} - {d['error']}"
+    return (f"ok - {where} - {d['rows']} row(s), last write "
+            f"{d['updated_at'] or 'never'} ({d['driver']})"
+            + (" - WARNING: this is Supabase's direct host (IPv6 only); use the pooler "
+               "connection string" if d["looks_direct"] else ""))
+
+
 def mirror_health() -> dict:
     """What /status shows about the mirror. No secret, no connection string."""
     return {"enabled": bool(DB_URL), "table": REMOTE_TABLE,

@@ -176,7 +176,7 @@ everything else lives behind `/menu` buttons or plain language.
 **Everyone** — `/start` `/menu` `/help` `/privacy` `/memory` `/reminders` `/forget` `/voice` `/id`
 `/skills`
 
-**Owner** — the ten above, plus `/brain` `/improve` `/diag`
+**Owner** — the ten above, plus `/brain` `/improve` `/diag` `/db`
 
 Nothing else needs a command:
 
@@ -345,6 +345,13 @@ minute"). It never pastes a wall of raw search results into the chat.
 
 ---
 
+**YouTube needs no API key.** Metadata comes from **yt-dlp** first (title, channel, views,
+likes, publish date, duration, thumbnail), with the old innerTube/oEmbed chain kept only as a
+fallback. `YOUTUBE_API_KEY` is optional and only adds comments — without it the bot says
+"comments: not available" instead of inventing a number. The same library reads TikTok, X,
+Instagram, Facebook and Twitch.
+
+
 ## Self-improvement
 
 The bot can propose a change to its own source. It can never apply one on its own.
@@ -466,19 +473,50 @@ host and refuses private, loopback and link-local addresses, with a port allowli
 
 ---
 
-## Project layout
+## Project layout — and why `bot.py` is one file
 
 ```
-avenor-ai-telegram-bot/
-├── bot.py              Handlers, commands, model chain, research, files, self-improvement
-├── memory.py           The JSON store
-├── requirements.txt    Dependencies
-├── .env.example        Environment template (a template — the bot reads the real environment)
-├── privacy-policy.md   What is stored and what leaves the server
-├── .gitignore          Must be named exactly ".gitignore", or git reads none of it
-├── LICENSE             MIT
-└── README.md
+avenor-ai-bot/
+├── bot.py                    Wiring: handlers, commands, model chain, research, files
+├── memory.py                 The JSON store + the Supabase mirror + the /db check
+├── packs.py                  The persona: CORE + the packs a message needs (pure)
+├── channels.py               Channel routing: Lab / Feed / Club (pure)
+├── .github/workflows/        changelog Action (see "What reaches #changelog")
+├── .github/scripts/          the filter behind it (stdlib only, --dry-run)
+├── requirements.txt          Dependencies
+├── .env.example              Environment template (a template — the bot reads the real env)
+├── privacy-policy.md, TERMS.md, LICENSE, README.md
 ```
+
+**Decision: `bot.py` stays one deployable file.** Measured, not assumed:
+
+| Fact | Number |
+|---|---|
+| `bot.py` | 15,863 lines, 737 KB, 541 functions |
+| AST parse (once, then cached as `.pyc`) | 459 ms |
+| Cold import of the whole bot | 3.1–4.1 s |
+| of which **third-party** (`google.genai`, `telegram`, `aiohttp`) | ~2.5 s |
+| of which **`bot.py` itself** (compile + execute) | ~0.5 s, once |
+
+Splitting 737 KB into ten modules cannot save the 2.5 s that third-party imports cost, and it
+would cost ~0.5 s only on the very first run of a fresh container. Import cost is set by how
+eagerly a package wires its submodules, not by how much code a project has ([The Import Tax,
+arXiv 2609.02753](https://arxiv.org/html/2609.02753v1)). For a long-running async process that
+touches everything on the first message, moving imports around only moves the cost.
+
+Two things a split would actively break:
+
+1. **Self-improvement edits this file by exact string match**, one hunk, on an allowlist. Ten
+   files means ten ways for a proposal to land in the wrong place, and the owner approves a diff
+   they then cannot follow.
+2. **`render.yaml` runs `python bot.py`.** One file is one artifact to copy, one thing to test,
+   one thing to deploy.
+
+So the rule is: **pure logic lives in a module** (`packs.py`, `channels.py`, `memory.py` are all
+pure and unit-tested), **`bot.py` only wires I/O**. New pure helpers go into a module; new
+handlers go into `bot.py`. And one hard rule from this project's own history: *never define a
+helper inside an `if`/`try` block* — that is exactly how `_start_listening` became invisible to
+`on_ready` and kept the bot out of a voice channel for three deploys.
 
 ---
 

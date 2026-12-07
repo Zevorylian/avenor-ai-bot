@@ -804,17 +804,13 @@ def _short_ctx(context: str, limit: int = 900) -> str:
         keep.append(ln)
     return "\n".join(keep)
 
+# Three lines, the person's name, nothing else. The old card printed an "entry pass" with the
+# account ID and the join date - the ID is not something to publish in a group, and a wall of
+# text is not a welcome.
 WELCOME_CAPTION = (
-    "Welcome to Avenor Club, {name}.\n"
-    "\n"
-    "Here is your entry pass:\n"
-    "\n"
-    "Name: {name}\n"
-    "ID: {id}\n"
-    "Joined: {date}\n"
-    "\n"
-    "Make yourself at home. If you have any questions, just drop a message. "
-    "See you in the chat."
+    "Acha laga aapko yahan dekh kar, {name} 🙌\n"
+    "Kuch bhi poochho - main yahin hoon.\n"
+    "Shuru karne ke liye /help bhejo, ya seedha message kar do."
 )
 # Plain text on purpose: Unicode decorative glyphs (\U0001d5d4-style) defeated every
 # plain-text search for the bot's name and screen readers read them letter by letter.
@@ -7753,8 +7749,7 @@ async def on_button(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def send_welcome(bot, chat_id: int, user) -> None:
-    caption = WELCOME_CAPTION.format(
-        name=user.full_name, id=user.id, date=now_local().strftime("%d %b %Y"))
+    caption = WELCOME_CAPTION.format(name=(user.full_name or "friend")[:60])
     await rate_gate(chat_id)
     if os.path.exists(WELCOME_IMAGE):
         try:
@@ -10094,6 +10089,18 @@ async def _youtube_context(url: str, chat_id: int = 0) -> str:
     views = published = thumb = ""
     comment_total = ""
     comments: list = []
+    # 0. yt-dlp FIRST: keyless, maintained, already installed for social links. Everything
+    #    below stays as a fallback, because YouTube changes shape without notice - but the
+    #    operator is not going to create an API key, so this must not depend on one.
+    _yd = await _yt_ytdlp_meta(canon)
+    if _yd:
+        title = _yd.get("title", "") or title
+        author = _yd.get("author", "") or author
+        views = _yd.get("views", "") or views
+        published = _yd.get("published", "") or published
+        desc = _yd.get("desc", "") or desc
+        thumb = _yd.get("thumb", "") or thumb
+        log.info("yt: yt-dlp read %s (views=%s)", vid, views or "none")
     # 1. YouTube's own public oEmbed endpoint (documented, no key).
     try:
         r = await HTTP.get("https://www.youtube.com/oembed",
@@ -10108,9 +10115,9 @@ async def _youtube_context(url: str, chat_id: int = 0) -> str:
     # 2. The reliable sources first: the official API (if a key is set), then a keyless
     #    mirror. Only if both fail does the scraping chain below get a turn.
     likes = ""
-    _meta = await _yt_api_meta(vid)
-    if not _meta:
-        _meta = await _yt_piped_meta(vid)
+    _meta = {}
+    if not (title and views):
+        _meta = await _yt_api_meta(vid) or await _yt_piped_meta(vid)
     if _meta:
         title = title or _meta.get("title", "")
         author = author or _meta.get("author", "")
@@ -11968,6 +11975,12 @@ async def _discord_runner() -> None:
         return _i
 
     log.info("discord voice: %s", _voice_status_line())
+    if DISCORD_VOICE_CHANNELS and not DISCORD_VC:
+        # The single most common reason "voice does not work": it was never switched on.
+        # A warning in the log the operator already reads beats another round of guessing.
+        log.warning("discord: DISCORD_VOICE_CHANNEL is set (%s) but DISCORD_VC=false - voice "
+                    "is OFF. Set DISCORD_VC=true in the environment, then redeploy.",
+                    ",".join(sorted(DISCORD_VOICE_CHANNELS)))
     _want_members = bool(DISCORD_WELCOME_ON and DISCORD_MEMBERS_INTENT)
     intents = _make_intents(True, _want_members)
     client = discord.Client(intents=intents)
@@ -13057,10 +13070,11 @@ async def cmd_diag(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
                        "Intent in the portal" if DISCORD_WELCOME_ON else "off (DISCORD_WELCOME_ON=false)")),
              "🎬 YouTube: " + ("Data API key set (official views/comments)"
                               if YOUTUBE_API_KEY else
-                              f"no API key - {len(YT_PIPED_INSTANCES)} keyless mirror(s) + scrape"),
+                              "yt-dlp (keyless, no API key needed)"),
              f"🔊 TTS: {'on' if client is not None else 'off'} "
              f"(voice: {_chat_voice(u.effective_chat.id)})",
              f"🎙 ffmpeg: {'yes' if _ffmpeg_exe() else 'no (voice sent as audio)'}",
+             "🗄 DB mirror: " + (MEM.db_line()[:150] if MEM is not None else "memory.py off"),
              f"🧠 Memory: {LOG_LINES} lines/chat",
              f"⌨️ Commands: {len(PUBLIC_COMMANDS)} published ({lines_note})",
              f"📝 Prompt: ~{prompt_tokens_approx(sys_prompt_for(''))} tok core, "
@@ -14502,6 +14516,48 @@ async def _ask_role(role: str, sys_instr: str, prompt: str, deadline: float) -> 
     return "", "", attempts_total
 
 
+async def _yt_ytdlp_meta(url: str) -> dict:
+    """YouTube metadata from yt-dlp: title, channel, views, likes, date, thumbnail.
+
+    Keyless and maintained, which is the point: the operator will not create a YouTube Data
+    API key, and the innerTube/scrape chain breaks whenever YouTube changes shape. yt-dlp is
+    already a dependency for social links, so this costs nothing extra.
+    """
+    if not _ytdlp_ready():
+        return {}
+    try:
+        info = await asyncio.wait_for(asyncio.to_thread(_ytdlp_sync, url), timeout=30)
+    except Exception as e:  # noqa: BLE001
+        log.info("yt: yt-dlp could not read %s (%s)", (url or "")[:50], str(e)[:100])
+        return {}
+    if not isinstance(info, dict):
+        return {}
+    out = {}
+    try:
+        if info.get("title"):
+            out["title"] = str(info["title"])[:200]
+        who = info.get("uploader") or info.get("channel")
+        if who:
+            out["author"] = str(who)[:120]
+        for key, field in (("views", "view_count"), ("likes", "like_count"),
+                           ("comments", "comment_count")):
+            if info.get(field) is not None:
+                out[key] = f"{int(info[field]):,}"
+        _d = str(info.get("upload_date") or "")
+        if len(_d) == 8 and _d.isdigit():
+            out["published"] = f"{_d[0:4]}-{_d[4:6]}-{_d[6:8]}"
+        if info.get("duration"):
+            _sec = int(info["duration"])
+            out["duration"] = f"{_sec // 60}:{_sec % 60:02d}"
+        if info.get("thumbnail"):
+            out["thumb"] = str(info["thumbnail"])[:300]
+        if info.get("description"):
+            out["desc"] = " ".join(str(info["description"]).split())[:600]
+    except Exception as e:  # noqa: BLE001
+        log.debug("yt: yt-dlp field mapping failed (%s)", str(e)[:80])
+    return out
+
+
 def _improve_plan(topic: str, text: str) -> dict:
     """Parse the planner's reply into {goal, file, risk}. Tolerant of extra prose. Pure."""
     out = {"goal": "", "file": "", "risk": ""}
@@ -14832,6 +14888,36 @@ async def cmd_improve(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
         InlineKeyboardButton("❌ Reject", callback_data=f"imp_no:{pid}"),
     ]])
     await msg.edit_text(body, parse_mode="Markdown", reply_markup=kb)
+
+
+async def cmd_db(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
+    """Owner-only: is the Supabase mirror actually working? Real connection, real error."""
+    if not is_owner(u.effective_user):
+        await u.message.reply_text("That command is owner-only.")
+        return
+    if MEM is None:
+        await u.message.reply_text("memory.py is not loaded, so there is no mirror at all.")
+        return
+    msg = await u.message.reply_text("Checking the database…")
+    d = await asyncio.to_thread(MEM.db_check)
+    if not d.get("enabled"):
+        await msg.edit_text(
+            "No database configured.\n\n"
+            "Set `SUPABASE_DB_URL` (Render → Environment) to the Supabase **pooler** "
+            "connection string, then redeploy.")
+        return
+    lines = [f"*DB:* {'OK' if not d['error'] else 'FAILED'}",
+             f"host: `{d['host']}:{d['port'] or '?'}` / `{d['db'] or '?'}`",
+             f"driver: {d['driver'] or 'none'}",
+             f"table: `{d['table']}` — {d['rows']} row(s)",
+             f"last write: {d['updated_at'] or 'never'}"]
+    if d.get("looks_direct"):
+        lines.append("⚠️ this is Supabase's DIRECT host (IPv6 only). Use the pooler "
+                     "string: Project Settings → Database → Connection string → "
+                     "*Session pooler*.")
+    if d["error"]:
+        lines.append(f"error: `{d['error'][:300]}`")
+    await msg.edit_text("\n".join(lines), parse_mode="Markdown")
 
 
 async def cmd_brain(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
@@ -15561,6 +15647,7 @@ def _build_app() -> Application:
     app.add_handler(CommandHandler("holiday", cmd_holiday))
     app.add_handler(CommandHandler("ai", cmd_ai))
     app.add_handler(CommandHandler("research", cmd_research))
+    app.add_handler(CommandHandler("db", cmd_db))
     app.add_handler(CommandHandler("welcome", cmd_welcome))
     app.add_handler(CommandHandler("diag", cmd_diag))
     app.add_handler(CommandHandler("improve", cmd_improve))
