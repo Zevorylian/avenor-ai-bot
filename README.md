@@ -202,9 +202,13 @@ plus `/join` and `/speak` when voice is on.
 
 | List | Behaviour | Default channels |
 |---|---|---|
-| `DISCORD_AUTO_CHANNELS` | answers every message — no @mention, no command | ai-chat, research-lab, image-lab, file-lab, voice-lab, coding-lab |
-| `DISCORD_MENTION_CHANNELS` | answers only on @Avenor or `/ask` | general, introductions, showcase, suggestions, bug-reports, quickstart, memory-guide |
-| `DISCORD_IGNORE_CHANNELS` | never answers, not even when mentioned | welcome, rules, announcements, changelog, admin-room, bot-logs, mod-log |
+| `DISCORD_AUTO_CHANNELS` | answers every message — no @mention, no command | ai-chat, research-lab, image-lab, file-lab, voice-lab, coding-lab, **welcome**, **introductions** |
+| `DISCORD_MENTION_CHANNELS` | answers only on @Avenor or `/ask` | general, showcase, suggestions, bug-reports, quickstart, memory-guide |
+| `DISCORD_IGNORE_CHANNELS` | never answers, not even when mentioned | rules, announcements, changelog, admin-room, bot-logs, mod-log |
+
+Why those two are auto: the six labs are the bot's own rooms, and #welcome / #introductions are
+where a newcomer expects a voice. #general stays on mention on purpose — a bot answering every
+message in the room where people talk to each other stops it being a conversation.
 
 A channel in none of the lists answers freely, so the bot is never mysteriously silent. An
 explicit `DISCORD_CHANNELS` allowlist still overrides all three.
@@ -238,6 +242,33 @@ Four things have to be right, and each fails differently, so `/diag` reports the
 | `libopus` on the host | Discord streams Opus | joins, plays nothing, no error |
 | `PyNaCl` | voice encryption | voice commands never load |
 | `discord-ext-voice-recv` (GitHub, not PyPI) | discord.py **cannot** receive audio | bot speaks but cannot hear |
+
+### Join greetings (no typing for the owner)
+
+When someone joins, the bot posts three lines in **#welcome** with their name — nothing for you
+to write:
+
+```
+👋 Welcome @Deepak to **Avenor AI**!
+Ask anything in #ai-chat, live lookups in #research-lab, code in #coding-lab, pictures in #image-lab.
+Start with #quickstart, and the rules are in #rules. Have fun.
+```
+
+Two switches, in this order:
+
+1. Discord Developer Portal → your app → **Bot** → *Privileged Gateway Intents* →
+   **Server Members Intent: ON** → Save.
+2. Set **`DISCORD_MEMBERS_INTENT=true`** in the environment, then redeploy.
+
+Step 2 alone is not enough, and step 1 alone is not enough. And do not set step 2 *before* step 1:
+requesting a privileged intent the portal has not enabled makes Discord refuse the whole
+connection (close code 4014), which looks like "the bot is offline". `DISCORD_WELCOME_ON=false`
+turns the greeting off; `DISCORD_WELCOME_TEXT` replaces the text (`{mention} {name} {server}`).
+
+`/diag` shows the truth: `👋 Discord welcome: on -> #welcome` or the exact step that is missing.
+
+The greeting is independent of the channel's answer policy — #welcome can be `auto` (a newcomer
+says hi and gets a reply) or `mention`, and the join greeting still posts either way.
 
 ### What reaches #changelog
 

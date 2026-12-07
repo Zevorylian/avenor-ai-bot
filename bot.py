@@ -11138,8 +11138,37 @@ DISCORD_ENABLED = bool(DISCORD_TOKEN) and RUN_DISCORD
 DISCORD_VC = os.environ.get("DISCORD_VC", "false").strip().lower() in ("1", "true", "yes", "on")
 DISCORD_ANSWER_IN_CHANNELS = os.environ.get("DISCORD_ANSWER_IN_CHANNELS", "true").strip().lower() \
     in ("1", "true", "yes", "on")
+# ---- Join greeting ---------------------------------------------------------------------
+# A person joins, the bot says hello once in #welcome. Nothing for the owner to type.
+# This needs the SERVER MEMBERS intent, which is privileged: if the Developer Portal toggle
+# is off, requesting it makes Discord refuse the whole connection (4014) - so it is opt-in
+# rather than guessed. Enable "Server Members Intent" in the portal, then set
+# DISCORD_MEMBERS_INTENT=true.
+DISCORD_WELCOME_ON = (os.environ.get("DISCORD_WELCOME_ON", "true").strip().lower()
+                      in ("1", "true", "yes", "on"))
+DISCORD_MEMBERS_INTENT = (os.environ.get("DISCORD_MEMBERS_INTENT", "false").strip().lower()
+                          in ("1", "true", "yes", "on"))
+DISCORD_WELCOME_CHANNEL = (os.environ.get("DISCORD_WELCOME_CHANNEL", "welcome").strip()
+                           or "welcome")
+# {mention} {name} {server} {rules} {chat} are filled in. Keep it to three lines: a wall of
+# text is not a welcome, it is a manual.
+DISCORD_WELCOME_TEXT = os.environ.get("DISCORD_WELCOME_TEXT", "").strip()
+_DISCORD_WELCOME_DEFAULT = (
+    "👋 Welcome {mention} to **{server}**!\n"
+    "Ask anything in **#ai-chat**, live lookups in **#research-lab**, code in **#coding-lab**, "
+    "pictures in **#image-lab**.\n"
+    "Start with **#quickstart**, and the rules are in **#rules**. Have fun.")
 _DISCORD_STATE = {"ready": False, "guilds": 0, "channels": 0, "voice": 0, "last_error": "",
                   "last_skip": ""}
+# The client that is actually CONNECTED. In the degraded path a second client is created, and
+# every handler used to keep reading the first (dead) one - so the status line said "0 servers"
+# and the startup voice join never ran. Handlers read this instead.
+_DISCORD_LIVE = {"client": None}
+
+
+def _dc():
+    """The connected Discord client (or None). Handlers use this, never the closure."""
+    return _DISCORD_LIVE.get("client")
 _BOOT_AT = time.time()
 _LAST_BOOT_ERROR = ""
 
@@ -11153,6 +11182,10 @@ DISCORD_CHANNEL_HINTS = {
     "file-lab": "This channel is for documents. Offer to build a file (PDF, CSV, HTML).",
     "voice-lab": "This channel is for speech. Keep answers short so they read well aloud.",
     "ai-chat": "General AI chat.",
+    "welcome": "This is the welcome room. One or two short friendly lines, point the person at "
+               "#quickstart and #ai-chat, and do not repeat the join greeting.",
+    "introductions": "People introduce themselves here. Reply in one or two warm lines, use "
+                     "their name, and do not interview them or write an essay.",
 }
 
 
@@ -11193,17 +11226,21 @@ def _names(env_key: str, default: str) -> set:
 #   COMMUNITY    general · introductions · showcase · suggestions · bug-reports
 #   VOICE        avenor-live · voice-testing
 #   STAFF        admin-room · bot-logs · mod-log
+# AUTO means "answer without being asked". That is right where the bot IS the room's purpose
+# (the six labs) and where a newcomer expects a voice (welcome, introductions). It is wrong in
+# a room where PEOPLE talk to each other - #general with an always-on bot stops being a
+# conversation - so those stay on mention.
 DISCORD_AUTO_CHANNELS = _names(
     "DISCORD_AUTO_CHANNELS",
-    "ai-chat,research-lab,image-lab,file-lab,voice-lab,coding-lab")
+    "ai-chat,research-lab,image-lab,file-lab,voice-lab,coding-lab,welcome,introductions")
 DISCORD_MENTION_CHANNELS = _names(
     "DISCORD_MENTION_CHANNELS",
-    "general,introductions,showcase,suggestions,bug-reports,quickstart,memory-guide")
+    "general,showcase,suggestions,bug-reports,quickstart,memory-guide")
 # Broadcast and staff rooms: a bot answering in #announcements is noise, and #mod-log is not
 # a conversation. These never get an answer, not even to a direct @mention.
 DISCORD_IGNORE_CHANNELS = _names(
     "DISCORD_IGNORE_CHANNELS",
-    "welcome,rules,announcements,changelog,admin-room,bot-logs,mod-log")
+    "rules,announcements,changelog,admin-room,bot-logs,mod-log")
 # Voice: the bot joins these voice channels by itself when a person enters one, and speaks
 # the answers it gives in the paired text channel. A comma-separated list, because a server
 # normally has more than one room (avenor-live for real use, voice-testing to try it out) and
@@ -11397,6 +11434,27 @@ async def _discord_prepare_media(message):
     if not txt.strip():
         return None, None, None, "failed", ""
     return None, None, (txt.encode("utf-8"), "text/plain"), "doc_loaded", ""
+
+
+def _welcome_text(member_name: str, member_id, guild_name: str = "",
+                  template: str = "") -> str:
+    """The join greeting. Pure: no client, no network, so it can be tested.
+
+    Three lines at most, the person is mentioned (so they get the ping), and every channel it
+    names exists in the server it is written for. An owner-supplied template may use
+    {mention} {name} {server} {rules} {chat}.
+    """
+    tpl = (template or DISCORD_WELCOME_TEXT or _DISCORD_WELCOME_DEFAULT).strip()
+    name = " ".join(str(member_name or "").split())[:40] or "friend"
+    mention = f"<@{member_id}>" if member_id else name
+    fields = {"mention": mention, "name": name, "server": guild_name or "the server",
+              "rules": "#rules", "chat": "#ai-chat"}
+    try:
+        out = tpl.format(**fields)
+    except (KeyError, IndexError, ValueError):
+        out = _DISCORD_WELCOME_DEFAULT.format(**fields)
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    return "\n".join(lines[:3])[:900]
 
 
 def _voice_status_line() -> str:
@@ -11698,14 +11756,22 @@ async def _discord_runner() -> None:
     # attempt asks for it and a second client runs WITHOUT it: slash commands and
     # @mentions still work, and the reason is stated in the log, in /diag and once in
     # the server.
-    def _make_intents(with_content: bool):
+    def _make_intents(with_content: bool, with_members: bool = False):
         _i = discord.Intents.default()
         _i.message_content = bool(with_content)
+        # Privileged and OFF by default: asking for it while the portal toggle is off makes
+        # Discord refuse the entire connection (4014), so it follows an explicit opt-in.
+        _i.members = bool(with_members)
         _i.voice_states = DISCORD_VC
         return _i
 
-    intents = _make_intents(True)
+    _want_members = bool(DISCORD_WELCOME_ON and DISCORD_MEMBERS_INTENT)
+    intents = _make_intents(True, _want_members)
     client = discord.Client(intents=intents)
+    _DISCORD_LIVE["client"] = client
+    if DISCORD_WELCOME_ON and not DISCORD_MEMBERS_INTENT:
+        log.info("discord: join greetings are OFF - enable Server Members Intent in the "
+                 "Developer Portal, then set DISCORD_MEMBERS_INTENT=true")
     _DISCORD_STATE["degraded"] = ""
     tree = app_commands.CommandTree(client)
 
@@ -11713,16 +11779,17 @@ async def _discord_runner() -> None:
     async def on_ready():  # noqa: ANN202
         global _DISCORD_REMINDERS_STARTED
         _DISCORD_STATE["ready"] = True
-        _DISCORD_STATE["guilds"] = len(client.guilds)
-        _DISCORD_STATE["channels"] = sum(len(g.text_channels) for g in client.guilds)
-        _DISCORD_STATE["voice"] = sum(len(g.voice_channels) for g in client.guilds)
+        _c = _dc() or client
+        _DISCORD_STATE["guilds"] = len(_c.guilds)
+        _DISCORD_STATE["channels"] = sum(len(g.text_channels) for g in _c.guilds)
+        _DISCORD_STATE["voice"] = sum(len(g.voice_channels) for g in _c.guilds)
         log.info("discord: logged in as %s | servers=%s channels=%s voice=%s",
-                 client.user, _DISCORD_STATE["guilds"], _DISCORD_STATE["channels"],
+                 _c.user, _DISCORD_STATE["guilds"], _DISCORD_STATE["channels"],
                  _DISCORD_STATE["voice"])
-        for g in client.guilds:
+        for g in _c.guilds:
             log.info("discord: server '%s' (%s) | text=%s voice=%s", g.name, g.id,
                      len(g.text_channels), len(g.voice_channels))
-        if not client.guilds:
+        if not _c.guilds:
             log.error("discord: the bot is in ZERO servers, so it cannot answer anything. "
                       "Invite it with BOTH scopes: https://discord.com/oauth2/authorize?"
                       "client_id=<APPLICATION_ID>&permissions=311388654656"
@@ -11733,7 +11800,7 @@ async def _discord_runner() -> None:
         # A restart while people are already sitting in the voice channel used to leave the
         # bot outside until someone re-joined. Walk in on ready instead.
         if DISCORD_VC and DISCORD_VOICE_CHANNELS:
-            for _g in client.guilds:
+            for _g in _c.guilds:
                 for _ch in getattr(_g, "voice_channels", []) or []:
                     if (_ch.name or "").lower() not in DISCORD_VOICE_CHANNELS:
                         continue
@@ -11763,9 +11830,37 @@ async def _discord_runner() -> None:
             log.warning("discord: slash sync failed (%s)", str(e)[:120])
 
     @client.event
+    async def on_member_join(member):  # noqa: ANN202
+        """Say hello once when someone joins. Needs the Server Members intent to fire."""
+        try:
+            if not DISCORD_WELCOME_ON or getattr(member, "bot", False):
+                return
+            guild = getattr(member, "guild", None)
+            if guild is None:
+                return
+            target = None
+            for ch in getattr(guild, "text_channels", []) or []:
+                if (getattr(ch, "name", "") or "").lower() == DISCORD_WELCOME_CHANNEL.lower():
+                    target = ch
+                    break
+            if target is None:
+                log.info("discord: joined %s but there is no #%s channel to greet them in",
+                         getattr(member, "name", "?"), DISCORD_WELCOME_CHANNEL)
+                return
+            text = _welcome_text(getattr(member, "display_name", "") or
+                                 getattr(member, "name", ""),
+                                 getattr(member, "id", 0), getattr(guild, "name", ""))
+            await target.send(text, allowed_mentions=discord.AllowedMentions(
+                everyone=False, roles=False, users=True))
+            log.info("discord: greeted %s in #%s", getattr(member, "name", "?"),
+                     DISCORD_WELCOME_CHANNEL)
+        except Exception as e:  # noqa: BLE001
+            log.warning("discord: could not greet the new member (%s)", str(e)[:120])
+
+    @client.event
     async def on_message(message):  # noqa: ANN202
         try:
-            await _discord_handle_message(message, client, discord)
+            await _discord_handle_message(message, _dc() or client, discord)
         except Exception as e:  # noqa: BLE001
             _DISCORD_STATE["last_error"] = str(e)[:200]
             log.warning("discord: on_message failed: %s", str(e)[:150])
@@ -12123,6 +12218,7 @@ async def _discord_runner() -> None:
             for _nm, _fn in client.__dict__.items():
                 if _nm.startswith("on_") and callable(_fn):
                     _lc.event(_fn)
+            _DISCORD_LIVE["client"] = _lc       # handlers follow the client that connected
             await _lc.start(DISCORD_TOKEN)
         except Exception as e2:  # noqa: BLE001
             _DISCORD_STATE["last_error"] = "degraded connect failed: " + str(e2)[:120]
@@ -12803,6 +12899,11 @@ async def cmd_diag(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
              f"🖼 Vision: {'on' if client is not None else 'off (no Gemini key)'}",
              "🎧 Discord voice: " + _voice_status_line(),
              "🔇 Discord intents: " + (_DISCORD_STATE.get("degraded") or "full"),
+             "👋 Discord welcome: " + (
+                 f"on -> #{DISCORD_WELCOME_CHANNEL}" if (DISCORD_WELCOME_ON
+                                                         and DISCORD_MEMBERS_INTENT)
+                 else ("off - set DISCORD_MEMBERS_INTENT=true after enabling Server Members "
+                       "Intent in the portal" if DISCORD_WELCOME_ON else "off (DISCORD_WELCOME_ON=false)")),
              "🎬 YouTube: " + ("Data API key set (official views/comments)"
                               if YOUTUBE_API_KEY else
                               f"no API key - {len(YT_PIPED_INSTANCES)} keyless mirror(s) + scrape"),
