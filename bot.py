@@ -11491,9 +11491,15 @@ def _voice_status_line() -> str:
     """
     v = _voice_ready()
     rooms = ",".join(sorted(DISCORD_VOICE_CHANNELS)) or "off"
+    if not DISCORD_VC:
+        return (f"off (DISCORD_VC=false - set it to true to use voice) | home: "
+                f"{DISCORD_VOICE_HOME or 'none'} | rooms: {rooms}")
     tail = (f" | home: {DISCORD_VOICE_HOME or 'none'}"
             f" | {'always on' if DISCORD_VOICE_ALWAYS else 'on demand'}"
             f" | rooms: {rooms}")
+    if not v.get("dave"):
+        return ("off - davey missing: Discord refuses voice with 4017 (E2EE required). "
+                'Fix: pip install "discord.py[voice]"' + tail)
     if not (v.get("nacl") and v.get("opus")):
         missing = ", ".join(k for k, ok in v.items() if not ok)
         return f"off - missing {missing}{tail}"
@@ -11504,16 +11510,29 @@ def _voice_status_line() -> str:
         out += " only (hearing needs discord-ext-voice-recv)"
     if not v.get("ffmpeg"):
         out += " | no ffmpeg"
+    _err = _DISCORD_STATE.get("voice_error")
+    if _err:
+        out += f" | last join failed: {_err[:90]}"
     return out + tail
 
 
 def _voice_ready() -> dict:
     """Which pieces of voice are present on this host. Pure (imports only, never raises).
 
-    Voice has four moving parts and each one fails differently, so /diag reports them
-    separately instead of one vague "voice: on".
+    Five moving parts, each failing differently, so /diag reports them separately instead of
+    one vague "voice: on".
     """
-    out = {"nacl": False, "opus": False, "recv": False, "ffmpeg": bool(_ffmpeg_exe())}
+    out = {"dave": False, "nacl": False, "opus": False, "recv": False,
+           "ffmpeg": bool(_ffmpeg_exe())}
+    # DAVE (E2EE) is mandatory since March 2026: without the `davey` module the voice gateway
+    # closes with 4017 and the bot never appears in the channel - which looks exactly like a
+    # permissions problem. It ships with discord.py's [voice] extra, not the bare package.
+    try:
+        import davey  # noqa: F401
+        _ = davey
+        out["dave"] = True
+    except Exception:  # noqa: BLE001
+        pass
     try:
         import nacl  # noqa: F401
         _ = nacl  # presence check only
@@ -11592,7 +11611,17 @@ async def _discord_speak(guild, text: str) -> bool:
             if vc.is_playing():
                 log.warning("discord: still speaking after 30 s - dropping the newest line")
                 return False
-            vc.play(discord.FFmpegPCMAudio(io.BytesIO(ogg), pipe=True, executable=_exe))
+            # FFmpegOpusAudio makes FFMPEG do the Opus encoding, so the bot can speak on a
+            # host with no libopus. FFmpegPCMAudio needs libopus in-process, which a slim
+            # container usually does not have - that is the "joins but says nothing" case.
+            try:
+                _probe = discord.FFmpegOpusAudio(io.BytesIO(wav), pipe=True, executable=_exe)
+                _probe.read()                 # raises here if ffmpeg cannot encode
+                _probe.cleanup()
+                vc.play(discord.FFmpegOpusAudio(io.BytesIO(wav), pipe=True, executable=_exe))
+            except Exception as e:  # noqa: BLE001
+                log.debug("discord: opus path unavailable (%s) - using PCM", str(e)[:80])
+                vc.play(discord.FFmpegPCMAudio(io.BytesIO(ogg), pipe=True, executable=_exe))
         log.info("discord: spoke the answer in %s", getattr(vc.channel, "name", "?"))
         return True
     except Exception as e:  # noqa: BLE001
@@ -11775,6 +11804,103 @@ async def _discord_handle_message(message, client, discord) -> None:
         await _discord_speak(_guild, out)
 
 
+# ---- Discord voice: shared by on_ready, the voice-state event and /join ---------------
+# These two used to be defined INSIDE `if DISCORD_VC:` in _discord_runner, which made
+# them local to that block. on_ready could not see them, so the startup join died with
+# a NameError that an `except` turned into a one-line warning - the bot never entered
+# voice and the log looked almost normal. Module level, one definition, every caller.
+def _paired_text(guild):  # noqa: ANN001, ANN202
+    """The text channel the voice answers are posted in."""
+    for _c in getattr(guild, "text_channels", []) or []:
+        if (getattr(_c, "name", "") or "").lower() in DISCORD_SPEAK_CHANNELS:
+            return _c
+    return getattr(guild, "system_channel", None) or (
+        (getattr(guild, "text_channels", []) or [None])[0])
+
+async def _start_listening(vc, guild, text_channel):  # noqa: ANN001, ANN202
+    """Hear people in the voice channel: PCM -> silence -> Whisper -> answer.
+
+    discord.py cannot receive audio by itself, so this needs the community
+    extension `discord-ext-voice-recv` (not on PyPI). Without it the bot still
+    speaks; it just cannot hear. One clear line, not a silent failure.
+    """
+    try:
+        from discord.ext import voice_recv
+    except ImportError:
+        log.warning("discord: voice INPUT needs "
+                    "`pip install git+https://github.com/imayhaveborkedit/"
+                    "discord-ext-voice-recv` - the bot will speak but not hear")
+        return False
+    try:
+        class _Sink(voice_recv.AudioSink):  # noqa: D401
+            def __init__(self):
+                super().__init__()
+                self.buf = {}
+                self.last = {}
+
+            def wants_opus(self):
+                return False
+
+            def write(self, user, data):
+                if user is None or getattr(user, "bot", False):
+                    return
+                pcm = getattr(data, "pcm", None)
+                if not pcm:
+                    return
+                uid = getattr(user, "id", 0)
+                self.buf.setdefault(uid, bytearray()).extend(pcm)
+                self.last[uid] = time.time()
+
+            def cleanup(self):
+                self.buf.clear()
+
+        sink = _Sink()
+        vc.listen(sink)
+
+        async def _pump():
+            while getattr(vc, "is_connected", lambda: False)():
+                await asyncio.sleep(1.0)
+                now = time.time()
+                for uid, chunk in list(sink.buf.items()):
+                    # 1.2 s of silence ends an utterance
+                    if now - sink.last.get(uid, 0) < 1.2:
+                        continue
+                    data = bytes(chunk)
+                    sink.buf[uid] = bytearray()
+                    if len(data) < 48000 * 2 * 0.4:      # under ~0.4 s of audio
+                        continue
+                    try:
+                        wav = await _pcm48_stereo_to_wav(data)
+                        if not wav:
+                            continue
+                        txt = await transcribe_groq(wav, "vc.wav", "audio/wav")
+                        if not txt or len(txt.strip()) < 2:
+                            continue
+                        log.info("discord vc heard: %s", txt[:60])
+                        out = await _discord_answer(
+                            txt, getattr(text_channel, "name", "") or "",
+                            getattr(guild, "name", "") or "",
+                            _discord_chat_id(getattr(text_channel, "id", 0)),
+                            "voice", user_id=uid)
+                        if out:
+                            if text_channel is not None:
+                                try:
+                                    await text_channel.send(
+                                        f"**{txt.strip()[:200]}**\n{out[:1500]}")
+                                except Exception:  # noqa: BLE001
+                                    pass
+                            await _discord_speak(guild, out)
+                    except Exception as e:  # noqa: BLE001
+                        log.debug("discord vc utterance failed: %s", str(e)[:90])
+
+        asyncio.create_task(_pump())
+        log.info("discord: listening in '%s'", getattr(vc.channel, "name", "?"))
+        return True
+    except Exception as e:  # noqa: BLE001
+        log.warning("discord: could not start listening (%s)", str(e)[:120])
+        return False
+
+
 async def _discord_runner() -> None:
     """Start the Discord client. Every failure is caught: Telegram must never notice."""
     if not DISCORD_ENABLED:
@@ -11857,7 +11983,12 @@ async def _discord_runner() -> None:
                                         if not m.bot] else " (empty - waiting)")
                         await _start_listening(_vc, _g, _paired_text(_g))
                 except Exception as e:  # noqa: BLE001
-                    log.warning("discord: startup join failed (%s)", str(e)[:100])
+                    # This used to be a warning, which is how a NameError stayed invisible for
+                    # a whole deploy. A voice join that fails at boot is an ERROR: the bot is
+                    # simply not in the room, and nothing else will say so.
+                    _DISCORD_STATE["voice_error"] = f"{type(e).__name__}: {str(e)[:120]}"
+                    log.error("discord: startup join of '%s' FAILED (%s: %s)",
+                              getattr(_want, "name", "?"), type(e).__name__, str(e)[:120])
         try:
             if DISCORD_GUILD_ID:
                 # copy_global_to() only fills the guild's command list. sync() WITHOUT the
@@ -12126,97 +12257,6 @@ async def _discord_runner() -> None:
                                          vc.channel.name)
                 except Exception as e:  # noqa: BLE001
                     log.warning("discord: voice state update failed (%s)", str(e)[:120])
-
-            def _paired_text(guild):  # noqa: ANN001, ANN202
-                """The text channel the voice answers are posted in."""
-                for _c in getattr(guild, "text_channels", []) or []:
-                    if (getattr(_c, "name", "") or "").lower() in DISCORD_SPEAK_CHANNELS:
-                        return _c
-                return getattr(guild, "system_channel", None) or (
-                    (getattr(guild, "text_channels", []) or [None])[0])
-
-            async def _start_listening(vc, guild, text_channel):  # noqa: ANN001, ANN202
-                """Hear people in the voice channel: PCM -> silence -> Whisper -> answer.
-
-                discord.py cannot receive audio by itself, so this needs the community
-                extension `discord-ext-voice-recv` (not on PyPI). Without it the bot still
-                speaks; it just cannot hear. One clear line, not a silent failure.
-                """
-                try:
-                    from discord.ext import voice_recv
-                except ImportError:
-                    log.warning("discord: voice INPUT needs "
-                                "`pip install git+https://github.com/imayhaveborkedit/"
-                                "discord-ext-voice-recv` - the bot will speak but not hear")
-                    return False
-                try:
-                    class _Sink(voice_recv.AudioSink):  # noqa: D401
-                        def __init__(self):
-                            super().__init__()
-                            self.buf = {}
-                            self.last = {}
-
-                        def wants_opus(self):
-                            return False
-
-                        def write(self, user, data):
-                            if user is None or getattr(user, "bot", False):
-                                return
-                            pcm = getattr(data, "pcm", None)
-                            if not pcm:
-                                return
-                            uid = getattr(user, "id", 0)
-                            self.buf.setdefault(uid, bytearray()).extend(pcm)
-                            self.last[uid] = time.time()
-
-                        def cleanup(self):
-                            self.buf.clear()
-
-                    sink = _Sink()
-                    vc.listen(sink)
-
-                    async def _pump():
-                        while getattr(vc, "is_connected", lambda: False)():
-                            await asyncio.sleep(1.0)
-                            now = time.time()
-                            for uid, chunk in list(sink.buf.items()):
-                                # 1.2 s of silence ends an utterance
-                                if now - sink.last.get(uid, 0) < 1.2:
-                                    continue
-                                data = bytes(chunk)
-                                sink.buf[uid] = bytearray()
-                                if len(data) < 48000 * 2 * 0.4:      # under ~0.4 s of audio
-                                    continue
-                                try:
-                                    wav = await _pcm48_stereo_to_wav(data)
-                                    if not wav:
-                                        continue
-                                    txt = await transcribe_groq(wav, "vc.wav", "audio/wav")
-                                    if not txt or len(txt.strip()) < 2:
-                                        continue
-                                    log.info("discord vc heard: %s", txt[:60])
-                                    out = await _discord_answer(
-                                        txt, getattr(text_channel, "name", "") or "",
-                                        getattr(guild, "name", "") or "",
-                                        _discord_chat_id(getattr(text_channel, "id", 0)),
-                                        "voice", user_id=uid)
-                                    if out:
-                                        if text_channel is not None:
-                                            try:
-                                                await text_channel.send(
-                                                    f"**{txt.strip()[:200]}**\n{out[:1500]}")
-                                            except Exception:  # noqa: BLE001
-                                                pass
-                                        await _discord_speak(guild, out)
-                                except Exception as e:  # noqa: BLE001
-                                    log.debug("discord vc utterance failed: %s", str(e)[:90])
-
-                    asyncio.create_task(_pump())
-                    log.info("discord: listening in '%s'", getattr(vc.channel, "name", "?"))
-                    return True
-                except Exception as e:  # noqa: BLE001
-                    log.warning("discord: could not start listening (%s)", str(e)[:120])
-                    return False
 
             @tree.command(name="join", description="Join your voice channel")
             async def _join(interaction):  # noqa: ANN001, ANN202

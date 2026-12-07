@@ -245,10 +245,15 @@ Four things have to be right, and each fails differently, so `/diag` reports the
 
 | Piece | Why | If missing |
 |---|---|---|
-| `discord.py >= 2.7.1` | voice channels use DAVE (E2EE) since March 2026 | the voice client connects and then fails **silently** |
-| `libopus` on the host | Discord streams Opus | joins, plays nothing, no error |
-| `PyNaCl` | voice encryption | voice commands never load |
+| `discord.py[voice] >= 2.7.1` | **the extra matters**: it installs `davey` (DAVE/E2EE, mandatory since 1 March 2026) and `PyNaCl` | the gateway closes with **4017 "E2EE required"** and the bot never appears in the channel — looks like a permissions bug, is not one |
+| `libopus` on the host | the PCM path needs it in-process | joins, plays nothing, no error (the bot now tries FFmpeg's own Opus encoder first, so this is no longer fatal for speaking) |
+| `PyNaCl` | voice encryption | "PyNaCl library needed in order to use voice" |
 | `discord-ext-voice-recv` (GitHub, not PyPI) | discord.py **cannot** receive audio | bot speaks but cannot hear |
+
+Bare `discord.py` is not enough for voice. `requirements.txt` asks for `discord.py[voice]`, and
+`/diag` names the exact missing piece (`davey`, `nacl`, `opus`, `recv`, `ffmpeg`). The permissions
+an invite needs are **View Channel + Connect + Speak** (already in the invite link above);
+`USE_VAD` is *not* required for a bot to play audio.
 
 ### Join greetings (no typing for the owner)
 
