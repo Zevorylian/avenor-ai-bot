@@ -11159,7 +11159,7 @@ _DISCORD_WELCOME_DEFAULT = (
     "pictures in **#image-lab**.\n"
     "Start with **#quickstart**, and the rules are in **#rules**. Have fun.")
 _DISCORD_STATE = {"ready": False, "guilds": 0, "channels": 0, "voice": 0, "last_error": "",
-                  "last_skip": ""}
+                  "last_skip": "", "voice_error": ""}
 # The client that is actually CONNECTED. In the degraded path a second client is created, and
 # every handler used to keep reading the first (dead) one - so the status line said "0 servers"
 # and the startup voice join never ran. Handlers read this instead.
@@ -11901,6 +11901,46 @@ async def _start_listening(vc, guild, text_channel):  # noqa: ANN001, ANN202
         return False
 
 
+async def _join_voice_on_start(guilds) -> list:
+    """Join the home voice room in each guild. Returns [(guild, room, result)].
+
+    Pulled out of on_ready so it can be exercised with fakes: "does the bot even TRY to join?"
+    was unanswerable from the log, and that is what made three rounds of guessing possible.
+    Never raises; every failure lands in _DISCORD_STATE["voice_error"] and in the returned list.
+    """
+    out = []
+    if not (DISCORD_VC and DISCORD_VOICE_CHANNELS):
+        return out
+    for g in guilds or []:
+        try:
+            rooms = [ch for ch in (getattr(g, "voice_channels", []) or [])
+                     if (getattr(ch, "name", "") or "").lower() in DISCORD_VOICE_CHANNELS]
+            occupied = [(ch.name or "").lower() for ch in rooms
+                        if [m for m in getattr(ch, "members", []) if not m.bot]]
+            name = _pick_voice_room([(ch.name or "") for ch in rooms], occupied,
+                                    DISCORD_VOICE_HOME, DISCORD_VOICE_ALWAYS)
+            want = next((ch for ch in rooms if (ch.name or "").lower() == name), None)
+            if want is None:
+                out.append((getattr(g, "name", "?"), "", "no configured room in this server"))
+                continue
+            if getattr(g, "voice_client", None) is not None:
+                out.append((getattr(g, "name", "?"), want.name, "already connected"))
+                continue
+            vc = await want.connect(self_deaf=False)
+            await _start_listening(vc, g, _paired_text(g))
+            _DISCORD_STATE["voice_error"] = ""
+            out.append((getattr(g, "name", "?"), want.name, "joined"))
+            log.info("discord: joined '%s' on startup%s", want.name,
+                     "" if [m for m in getattr(want, "members", []) if not m.bot]
+                     else " (empty - waiting)")
+        except Exception as e:  # noqa: BLE001
+            _DISCORD_STATE["voice_error"] = f"{type(e).__name__}: {str(e)[:150]}"
+            log.error("discord: startup join FAILED in '%s' (%s: %s)",
+                      getattr(g, "name", "?"), type(e).__name__, str(e)[:150])
+            out.append((getattr(g, "name", "?"), "", f"{type(e).__name__}: {str(e)[:120]}"))
+    return out
+
+
 async def _discord_runner() -> None:
     """Start the Discord client. Every failure is caught: Telegram must never notice."""
     if not DISCORD_ENABLED:
@@ -11927,6 +11967,7 @@ async def _discord_runner() -> None:
         _i.voice_states = DISCORD_VC
         return _i
 
+    log.info("discord voice: %s", _voice_status_line())
     _want_members = bool(DISCORD_WELCOME_ON and DISCORD_MEMBERS_INTENT)
     intents = _make_intents(True, _want_members)
     client = discord.Client(intents=intents)
@@ -11959,36 +12000,12 @@ async def _discord_runner() -> None:
         if not _DISCORD_REMINDERS_STARTED:
             _DISCORD_REMINDERS_STARTED = True
             asyncio.create_task(_discord_reminder_loop(client))
-        # Walk into voice on ready. Two things were wrong here: it only joined when a person
-        # was ALREADY sitting in the room (so after every deploy the bot was outside until
-        # somebody re-joined), and it never started the listener, so the startup join could
-        # speak but not hear. DISCORD_VOICE_ALWAYS=true now means "be there from boot".
+        # Walk into voice on ready: home room, even when it is empty (DISCORD_VOICE_ALWAYS).
+        # The decision lives in _join_voice_on_start so it can be tested with fakes.
         if DISCORD_VC and DISCORD_VOICE_CHANNELS:
-            for _g in _c.guilds:
-                _rooms = [ch for ch in (getattr(_g, "voice_channels", []) or [])
-                          if (getattr(ch, "name", "") or "").lower() in DISCORD_VOICE_CHANNELS]
-                _occupied = [(ch.name or "").lower() for ch in _rooms
-                             if [m for m in getattr(ch, "members", []) if not m.bot]]
-                _name = _pick_voice_room([(ch.name or "") for ch in _rooms], _occupied,
-                                         DISCORD_VOICE_HOME, DISCORD_VOICE_ALWAYS)
-                _want = next((ch for ch in _rooms
-                              if (ch.name or "").lower() == _name), None)
-                if _want is None:
-                    continue
-                try:
-                    if _g.voice_client is None:
-                        _vc = await _want.connect(self_deaf=False)
-                        log.info("discord: joined '%s' on startup%s", _want.name,
-                                 "" if [m for m in getattr(_want, "members", [])
-                                        if not m.bot] else " (empty - waiting)")
-                        await _start_listening(_vc, _g, _paired_text(_g))
-                except Exception as e:  # noqa: BLE001
-                    # This used to be a warning, which is how a NameError stayed invisible for
-                    # a whole deploy. A voice join that fails at boot is an ERROR: the bot is
-                    # simply not in the room, and nothing else will say so.
-                    _DISCORD_STATE["voice_error"] = f"{type(e).__name__}: {str(e)[:120]}"
-                    log.error("discord: startup join of '%s' FAILED (%s: %s)",
-                              getattr(_want, "name", "?"), type(e).__name__, str(e)[:120])
+            for _res in await _join_voice_on_start(_c.guilds):
+                log.info("discord: voice on startup -> %s / %s: %s", _res[0], _res[1] or "-",
+                         _res[2])
         try:
             if DISCORD_GUILD_ID:
                 # copy_global_to() only fills the guild's command list. sync() WITHOUT the
@@ -12199,6 +12216,40 @@ async def _discord_runner() -> None:
                                                         ephemeral=True)
         except Exception as e:  # noqa: BLE001
             log.debug("discord: could not report the command error (%s)", str(e)[:100])
+
+    @tree.command(name="voice", description="Why is (or isn't) the bot in voice?")
+    async def _voice_cmd(interaction):  # noqa: ANN001, ANN202
+        """One command that answers the only question that matters, from inside Discord.
+
+        It reports what is installed, what is configured, whether the bot is connected, and
+        then TRIES to join and returns the exact error. No log reading, no guessing.
+        """
+        await interaction.response.defer(thinking=True, ephemeral=True)
+        lines = ["**Voice**", f"`{_voice_status_line()}`"]
+        v = _voice_ready()
+        lines.append("pieces: " + ", ".join(f"{k}={'ok' if ok else 'MISSING'}"
+                                            for k, ok in v.items()))
+        lines.append(f"DISCORD_VC={DISCORD_VC} | always={DISCORD_VOICE_ALWAYS} | "
+                     f"home={DISCORD_VOICE_HOME or 'none'}")
+        guild = getattr(interaction, "guild", None)
+        vc = getattr(guild, "voice_client", None) if guild else None
+        lines.append("connected: " + (f"yes -> {getattr(vc.channel, 'name', '?')}"
+                                      if vc else "no"))
+        if DISCORD_VC and guild is not None and vc is None:
+            try:
+                res = await _join_voice_on_start([guild])
+                lines.append("join attempt: " + ("; ".join(f"{r[1] or '-'}: {r[2]}"
+                                                           for r in res) or "nothing to do"))
+            except Exception as e:  # noqa: BLE001
+                lines.append(f"join attempt raised {type(e).__name__}: {str(e)[:150]}")
+        _err = _DISCORD_STATE.get("voice_error")
+        if _err:
+            lines.append(f"last error: `{_err[:180]}`")
+        if not v.get("dave"):
+            lines.append('Fix: `pip install "discord.py[voice]"` (installs davey + PyNaCl)')
+        elif not v.get("opus"):
+            lines.append("Fix: `apt-get install -y libopus0` on the host (speaking only)")
+        await interaction.followup.send("\n".join(lines)[:1900], ephemeral=True)
 
     if DISCORD_VC:
         try:

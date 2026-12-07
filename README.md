@@ -250,6 +250,12 @@ Four things have to be right, and each fails differently, so `/diag` reports the
 | `PyNaCl` | voice encryption | "PyNaCl library needed in order to use voice" |
 | `discord-ext-voice-recv` (GitHub, not PyPI) | discord.py **cannot** receive audio | bot speaks but cannot hear |
 
+**Debug it from inside Discord: `/voice`.** One command reports what is installed
+(`dave`, `nacl`, `opus`, `recv`, `ffmpeg`), what is configured (`DISCORD_VC`, home room), whether
+the bot is connected, and then **tries to join and returns the exact exception** — so the reason
+is visible without reading a hosting log. It exists even when `DISCORD_VC=false`, which is the
+most common reason nothing happens at all.
+
 Bare `discord.py` is not enough for voice. `requirements.txt` asks for `discord.py[voice]`, and
 `/diag` names the exact missing piece (`davey`, `nacl`, `opus`, `recv`, `ffmpeg`). The permissions
 an invite needs are **View Channel + Connect + Speak** (already in the invite link above);
