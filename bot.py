@@ -11248,8 +11248,17 @@ DISCORD_IGNORE_CHANNELS = _names(
 # Set DISCORD_VOICE_CHANNEL="" to turn the auto-join off and keep only the /join command.
 DISCORD_VOICE_CHANNEL = os.environ.get("DISCORD_VOICE_CHANNEL",
                                        "avenor-live,voice-testing").strip()
-DISCORD_VOICE_CHANNELS = {c.strip().lower()
-                          for c in DISCORD_VOICE_CHANNEL.split(",") if c.strip()}
+_DISCORD_VOICE_ORDER = [c.strip().lower() for c in DISCORD_VOICE_CHANNEL.split(",") if c.strip()]
+DISCORD_VOICE_CHANNELS = set(_DISCORD_VOICE_ORDER)
+# A bot can only be in ONE voice channel per server, so "both rooms" means: sit in the HOME
+# room (the first one listed) and MOVE to the other when a person enters it.
+DISCORD_VOICE_HOME = _DISCORD_VOICE_ORDER[0] if _DISCORD_VOICE_ORDER else ""
+# true  -> join the home room at startup even when it is empty, and stay there
+# false -> old behaviour: wait for a person, leave when the room empties
+DISCORD_VOICE_ALWAYS = (os.environ.get("DISCORD_VOICE_ALWAYS", "true").strip().lower()
+                        in ("1", "true", "yes", "on"))
+# One speaker at a time per server: two answers must not talk over each other.
+_VOICE_SPEAK_LOCK: dict = {}
 # Only a TEXT channel can be the source of an answer, so this list holds text channels whose
 # answers are also spoken into the voice channel. voice-lab is the one for that.
 DISCORD_SPEAK_CHANNELS = _names("DISCORD_SPEAK_CHANNELS", "voice-lab")
@@ -11436,6 +11445,23 @@ async def _discord_prepare_media(message):
     return None, None, (txt.encode("utf-8"), "text/plain"), "doc_loaded", ""
 
 
+def _pick_voice_room(rooms, occupied, home: str = "", always: bool = True) -> str:
+    """Which room to join on startup. Pure: names in, name out ('' = do not join).
+
+    A person already sitting somewhere wins. Otherwise "always on" means the home room, even
+    empty - which is the whole point: the bot is there before anybody asks.
+    """
+    rooms = [str(r or "").lower() for r in (rooms or []) if r]
+    occ = {str(o or "").lower() for o in (occupied or []) if o}
+    for r in rooms:
+        if r in occ:
+            return r
+    if not always:
+        return ""
+    h = str(home or "").lower()
+    return h if h in rooms else (rooms[0] if rooms else "")
+
+
 def _welcome_text(member_name: str, member_id, guild_name: str = "",
                   template: str = "") -> str:
     """The join greeting. Pure: no client, no network, so it can be tested.
@@ -11458,16 +11484,19 @@ def _welcome_text(member_name: str, member_id, guild_name: str = "",
 
 
 def _voice_status_line() -> str:
-    """One honest line for /diag: can it SPEAK, can it HEAR, and in which rooms.
+    """One honest line for /diag: can it SPEAK, can it HEAR, where does it sit, and when.
 
     The old line said "ready (nacl+opus+recv)" while only checking nacl and opus, so a host
     that could speak but not hear reported itself fully ready.
     """
     v = _voice_ready()
     rooms = ",".join(sorted(DISCORD_VOICE_CHANNELS)) or "off"
+    tail = (f" | home: {DISCORD_VOICE_HOME or 'none'}"
+            f" | {'always on' if DISCORD_VOICE_ALWAYS else 'on demand'}"
+            f" | rooms: {rooms}")
     if not (v.get("nacl") and v.get("opus")):
         missing = ", ".join(k for k, ok in v.items() if not ok)
-        return f"off - missing {missing} | rooms: {rooms}"
+        return f"off - missing {missing}{tail}"
     out = "speak"
     if v.get("recv"):
         out += " + hear"
@@ -11475,7 +11504,7 @@ def _voice_status_line() -> str:
         out += " only (hearing needs discord-ext-voice-recv)"
     if not v.get("ffmpeg"):
         out += " | no ffmpeg"
-    return f"{out} | rooms: {rooms}"
+    return out + tail
 
 
 def _voice_ready() -> dict:
@@ -11552,11 +11581,18 @@ async def _discord_speak(guild, text: str) -> bool:
         if not ogg:
             return False
         _exe = _ffmpeg_exe() or "ffmpeg"
-        for _ in range(40):                    # wait for the previous line to finish
-            if not vc.is_playing():
-                break
-            await asyncio.sleep(0.25)
-        vc.play(discord.FFmpegPCMAudio(io.BytesIO(ogg), pipe=True, executable=_exe))
+        # One speaker per server. Two answers arriving together used to pass the is_playing()
+        # check at the same moment and talk over each other, which sounds like a broken bot.
+        _lk = _VOICE_SPEAK_LOCK.setdefault(getattr(guild, "id", 0), asyncio.Lock())
+        async with _lk:
+            for _ in range(120):               # up to 30 s for the previous line to finish
+                if not vc.is_playing():
+                    break
+                await asyncio.sleep(0.25)
+            if vc.is_playing():
+                log.warning("discord: still speaking after 30 s - dropping the newest line")
+                return False
+            vc.play(discord.FFmpegPCMAudio(io.BytesIO(ogg), pipe=True, executable=_exe))
         log.info("discord: spoke the answer in %s", getattr(vc.channel, "name", "?"))
         return True
     except Exception as e:  # noqa: BLE001
@@ -11797,21 +11833,31 @@ async def _discord_runner() -> None:
         if not _DISCORD_REMINDERS_STARTED:
             _DISCORD_REMINDERS_STARTED = True
             asyncio.create_task(_discord_reminder_loop(client))
-        # A restart while people are already sitting in the voice channel used to leave the
-        # bot outside until someone re-joined. Walk in on ready instead.
+        # Walk into voice on ready. Two things were wrong here: it only joined when a person
+        # was ALREADY sitting in the room (so after every deploy the bot was outside until
+        # somebody re-joined), and it never started the listener, so the startup join could
+        # speak but not hear. DISCORD_VOICE_ALWAYS=true now means "be there from boot".
         if DISCORD_VC and DISCORD_VOICE_CHANNELS:
             for _g in _c.guilds:
-                for _ch in getattr(_g, "voice_channels", []) or []:
-                    if (_ch.name or "").lower() not in DISCORD_VOICE_CHANNELS:
-                        continue
-                    if not [m for m in getattr(_ch, "members", []) if not m.bot]:
-                        continue
-                    try:
-                        if _g.voice_client is None:
-                            await _ch.connect(self_deaf=False)
-                            log.info("discord: joined '%s' on startup", _ch.name)
-                    except Exception as e:  # noqa: BLE001
-                        log.warning("discord: startup join failed (%s)", str(e)[:100])
+                _rooms = [ch for ch in (getattr(_g, "voice_channels", []) or [])
+                          if (getattr(ch, "name", "") or "").lower() in DISCORD_VOICE_CHANNELS]
+                _occupied = [(ch.name or "").lower() for ch in _rooms
+                             if [m for m in getattr(ch, "members", []) if not m.bot]]
+                _name = _pick_voice_room([(ch.name or "") for ch in _rooms], _occupied,
+                                         DISCORD_VOICE_HOME, DISCORD_VOICE_ALWAYS)
+                _want = next((ch for ch in _rooms
+                              if (ch.name or "").lower() == _name), None)
+                if _want is None:
+                    continue
+                try:
+                    if _g.voice_client is None:
+                        _vc = await _want.connect(self_deaf=False)
+                        log.info("discord: joined '%s' on startup%s", _want.name,
+                                 "" if [m for m in getattr(_want, "members", [])
+                                        if not m.bot] else " (empty - waiting)")
+                        await _start_listening(_vc, _g, _paired_text(_g))
+                except Exception as e:  # noqa: BLE001
+                    log.warning("discord: startup join failed (%s)", str(e)[:100])
         try:
             if DISCORD_GUILD_ID:
                 # copy_global_to() only fills the guild's command list. sync() WITHOUT the
@@ -12061,9 +12107,23 @@ async def _discord_runner() -> None:
                             and (vc.channel.name or "").lower() in DISCORD_VOICE_CHANNELS):
                         _humans = [m for m in vc.channel.members if not m.bot]
                         if not _humans:
-                            await vc.disconnect()
-                            log.info("discord: left voice channel '%s' (empty)",
-                                     vc.channel.name)
+                            if DISCORD_VOICE_ALWAYS:
+                                # "Always on" means it stays: a bot that keeps leaving an
+                                # empty room cannot be joined by the next person without a
+                                # delay, and every leave/join pair churns the connection.
+                                # It does go back HOME, so "where is the bot" stays predictable.
+                                _cur = (vc.channel.name or "").lower()
+                                if DISCORD_VOICE_HOME and _cur != DISCORD_VOICE_HOME:
+                                    for _h in getattr(guild, "voice_channels", []) or []:
+                                        if (getattr(_h, "name", "") or "").lower() == \
+                                                DISCORD_VOICE_HOME:
+                                            await vc.move_to(_h)
+                                            log.info("discord: back to home room '%s'", _h.name)
+                                            break
+                            else:
+                                await vc.disconnect()
+                                log.info("discord: left voice channel '%s' (empty)",
+                                         vc.channel.name)
                 except Exception as e:  # noqa: BLE001
                     log.warning("discord: voice state update failed (%s)", str(e)[:120])
 

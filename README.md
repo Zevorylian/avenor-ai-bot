@@ -228,11 +228,18 @@ START HERE broadcast rooms and the STAFF rooms never answer — a bot posting in
 #mod-log is noise. Voice-testing is a voice channel, so it is reached through `avenor-live`'s
 voice client, not through the text lists.
 
-**Voice.** With `DISCORD_VC=true`, the bot walks into any room listed in `DISCORD_VOICE_CHANNEL`
-(default `avenor-live,voice-testing`) by itself when a person joins — including on startup if
-someone is already there — speaks the answers it gives in the paired text channels
-(`DISCORD_SPEAK_CHANNELS`, default `voice-lab`), and leaves when the room empties. Two rooms, one
-setting: a bot that only knows the first room looks broken in the second.
+**Voice.** With `DISCORD_VC=true` the bot sits in voice **from boot**, not when someone asks:
+
+- `DISCORD_VOICE_HOME` is the **first** name in `DISCORD_VOICE_CHANNEL` (default
+  `avenor-live,voice-testing`). A bot can only be in one voice channel per server, so this is
+  where it lives.
+- `DISCORD_VOICE_ALWAYS=true` (default) — join the home room on startup **even when it is
+  empty**, stay there, and go back home when a room it was pulled into empties. Set it to
+  `false` for the old on-demand behaviour (join when a person enters, leave when empty).
+- A person entering **any** configured room pulls the bot there and starts the listener.
+- Answers are spoken in the paired text channel (`DISCORD_SPEAK_CHANNELS`, default `voice-lab`),
+  one at a time per server — two answers used to pass the "is it speaking?" check together and
+  talk over each other, which sounds like a broken bot.
 
 Four things have to be right, and each fails differently, so `/diag` reports them one by one:
 
