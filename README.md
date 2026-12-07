@@ -224,10 +224,11 @@ START HERE broadcast rooms and the STAFF rooms never answer — a bot posting in
 #mod-log is noise. Voice-testing is a voice channel, so it is reached through `avenor-live`'s
 voice client, not through the text lists.
 
-**Voice.** With `DISCORD_VC=true`, the bot walks into `avenor-live` (configurable) by itself when
-a person joins — including on startup if someone is already there — speaks the answers it gives in
-the paired text channels (`DISCORD_SPEAK_CHANNELS`, default `voice-lab`), and leaves when the
-channel empties.
+**Voice.** With `DISCORD_VC=true`, the bot walks into any room listed in `DISCORD_VOICE_CHANNEL`
+(default `avenor-live,voice-testing`) by itself when a person joins — including on startup if
+someone is already there — speaks the answers it gives in the paired text channels
+(`DISCORD_SPEAK_CHANNELS`, default `voice-lab`), and leaves when the room empties. Two rooms, one
+setting: a bot that only knows the first room looks broken in the second.
 
 Four things have to be right, and each fails differently, so `/diag` reports them one by one:
 
@@ -237,6 +238,34 @@ Four things have to be right, and each fails differently, so `/diag` reports the
 | `libopus` on the host | Discord streams Opus | joins, plays nothing, no error |
 | `PyNaCl` | voice encryption | voice commands never load |
 | `discord-ext-voice-recv` (GitHub, not PyPI) | discord.py **cannot** receive audio | bot speaks but cannot hear |
+
+### What reaches #changelog
+
+`.github/workflows/changelog.yml` posts to the Discord **#changelog** webhook. The filter is code
+(`.github/scripts/discord_changelog.py`), not a setting somebody has to remember:
+
+| Event | Posted? | Why |
+|---|---|---|
+| push to `main` | **yes** — up to 8 commit subjects, "+N more" | main is what users run |
+| push where every changed file is docs (`.md`, `.txt`, `docs/`) | **no** | "typo in README" is not a changelog entry |
+| push to any other branch | **no** | `fix/*`, `self-improve` — dev noise |
+| release published | **yes** — tag + release notes | the headline entry |
+| draft / prerelease | draft **no**, prerelease **yes** (marked 🧪) | a draft is not public |
+| pull request, issues, comments, stars, forks, watches, wiki, projects, packages, members, deployments, workflow runs, statuses, branch/tag create+delete | **no** | none of these changed anything a user can feel |
+
+Setup, once:
+
+1. Discord → #changelog → *Edit channel* → *Integrations* → *Webhooks* → **New Webhook** → copy URL.
+2. GitHub → repo **Settings → Secrets and variables → Actions** → **New repository secret**
+   → name `DISCORD_CHANGELOG_WEBHOOK`, value the URL.
+3. **Delete** any entry in **Settings → Webhooks** that points at the same Discord URL. GitHub's own
+   JSON is only understood by Discord at a URL ending in `/github`, it cannot filter branches, and
+   it would double-post every change. One source, one message.
+
+Test it without touching `main`: **Actions → changelog → Run workflow** (sends one test message).
+
+Note: a bot posting in #changelog is noise, so that channel is in `DISCORD_IGNORE_CHANNELS` — the
+changelog is written by this workflow, never by the bot itself.
 
 **Message Content intent.** If the portal toggle is off, Discord refuses the whole connection
 (close code 4014) and the bot never comes online. This build catches that, reconnects **without**

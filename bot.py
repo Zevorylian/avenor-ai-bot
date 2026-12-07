@@ -11204,10 +11204,15 @@ DISCORD_MENTION_CHANNELS = _names(
 DISCORD_IGNORE_CHANNELS = _names(
     "DISCORD_IGNORE_CHANNELS",
     "welcome,rules,announcements,changelog,admin-room,bot-logs,mod-log")
-# Voice: the bot joins this voice channel by itself when a person enters it, and speaks the
-# answers it gives in the paired text channels. Set DISCORD_VOICE_CHANNEL="" to turn the
-# auto-join off and keep only the /join command.
-DISCORD_VOICE_CHANNEL = os.environ.get("DISCORD_VOICE_CHANNEL", "avenor-live").strip()
+# Voice: the bot joins these voice channels by itself when a person enters one, and speaks
+# the answers it gives in the paired text channel. A comma-separated list, because a server
+# normally has more than one room (avenor-live for real use, voice-testing to try it out) and
+# a bot that only knows the first one looks broken in the second.
+# Set DISCORD_VOICE_CHANNEL="" to turn the auto-join off and keep only the /join command.
+DISCORD_VOICE_CHANNEL = os.environ.get("DISCORD_VOICE_CHANNEL",
+                                       "avenor-live,voice-testing").strip()
+DISCORD_VOICE_CHANNELS = {c.strip().lower()
+                          for c in DISCORD_VOICE_CHANNEL.split(",") if c.strip()}
 # Only a TEXT channel can be the source of an answer, so this list holds text channels whose
 # answers are also spoken into the voice channel. voice-lab is the one for that.
 DISCORD_SPEAK_CHANNELS = _names("DISCORD_SPEAK_CHANNELS", "voice-lab")
@@ -11392,6 +11397,27 @@ async def _discord_prepare_media(message):
     if not txt.strip():
         return None, None, None, "failed", ""
     return None, None, (txt.encode("utf-8"), "text/plain"), "doc_loaded", ""
+
+
+def _voice_status_line() -> str:
+    """One honest line for /diag: can it SPEAK, can it HEAR, and in which rooms.
+
+    The old line said "ready (nacl+opus+recv)" while only checking nacl and opus, so a host
+    that could speak but not hear reported itself fully ready.
+    """
+    v = _voice_ready()
+    rooms = ",".join(sorted(DISCORD_VOICE_CHANNELS)) or "off"
+    if not (v.get("nacl") and v.get("opus")):
+        missing = ", ".join(k for k, ok in v.items() if not ok)
+        return f"off - missing {missing} | rooms: {rooms}"
+    out = "speak"
+    if v.get("recv"):
+        out += " + hear"
+    else:
+        out += " only (hearing needs discord-ext-voice-recv)"
+    if not v.get("ffmpeg"):
+        out += " | no ffmpeg"
+    return f"{out} | rooms: {rooms}"
 
 
 def _voice_ready() -> dict:
@@ -11706,10 +11732,10 @@ async def _discord_runner() -> None:
             asyncio.create_task(_discord_reminder_loop(client))
         # A restart while people are already sitting in the voice channel used to leave the
         # bot outside until someone re-joined. Walk in on ready instead.
-        if DISCORD_VC and DISCORD_VOICE_CHANNEL:
+        if DISCORD_VC and DISCORD_VOICE_CHANNELS:
             for _g in client.guilds:
                 for _ch in getattr(_g, "voice_channels", []) or []:
-                    if (_ch.name or "").lower() != DISCORD_VOICE_CHANNEL.lower():
+                    if (_ch.name or "").lower() not in DISCORD_VOICE_CHANNELS:
                         continue
                     if not [m for m in getattr(_ch, "members", []) if not m.bot]:
                         continue
@@ -11920,14 +11946,14 @@ async def _discord_runner() -> None:
             async def on_voice_state_update(member, before, after):  # noqa: ANN202
                 """Walk into the voice channel when a person does, leave when it empties."""
                 try:
-                    if getattr(member, "bot", False) or not DISCORD_VOICE_CHANNEL:
+                    if getattr(member, "bot", False) or not DISCORD_VOICE_CHANNELS:
                         return
                     guild = getattr(member, "guild", None)
                     if guild is None:
                         return
-                    _target = DISCORD_VOICE_CHANNEL.lower()
                     _joined = getattr(after, "channel", None)
-                    if _joined is not None and (_joined.name or "").lower() == _target:
+                    _name = (_joined.name or "").lower() if _joined is not None else ""
+                    if _joined is not None and _name in DISCORD_VOICE_CHANNELS:
                         vc = guild.voice_client
                         if vc is None:
                             vc = await _joined.connect(self_deaf=False)
@@ -11937,11 +11963,12 @@ async def _discord_runner() -> None:
                         await _start_listening(vc, guild, _paired_text(guild))
                     vc = guild.voice_client
                     if (vc is not None and getattr(vc, "channel", None) is not None
-                            and (vc.channel.name or "").lower() == _target):
+                            and (vc.channel.name or "").lower() in DISCORD_VOICE_CHANNELS):
                         _humans = [m for m in vc.channel.members if not m.bot]
                         if not _humans:
                             await vc.disconnect()
-                            log.info("discord: left voice channel '%s' (empty)", _target)
+                            log.info("discord: left voice channel '%s' (empty)",
+                                     vc.channel.name)
                 except Exception as e:  # noqa: BLE001
                     log.warning("discord: voice state update failed (%s)", str(e)[:120])
 
@@ -12774,9 +12801,7 @@ async def cmd_diag(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
              "🌐 Pollinations text fallback: "
              + ("ON (opt-in)" if POLLINATIONS_TEXT_ENABLED else "off (opt-in only)"),
              f"🖼 Vision: {'on' if client is not None else 'off (no Gemini key)'}",
-             "🎧 Discord voice: " + (
-                 "ready (nacl+opus+recv)" if all(_voice_ready()[k] for k in ("nacl", "opus"))
-                 else "missing " + ", ".join(k for k, v in _voice_ready().items() if not v)),
+             "🎧 Discord voice: " + _voice_status_line(),
              "🔇 Discord intents: " + (_DISCORD_STATE.get("degraded") or "full"),
              "🎬 YouTube: " + ("Data API key set (official views/comments)"
                               if YOUTUBE_API_KEY else

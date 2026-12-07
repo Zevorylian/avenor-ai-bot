@@ -1,0 +1,51 @@
+# Posts to the Discord #changelog webhook.
+#
+# The event policy lives in .github/scripts/discord_changelog.py and is documented in
+# README.md ("What reaches #changelog"). Short version:
+#   push to main       -> posted (unless every changed file is documentation)
+#   release published  -> posted
+#   everything else    -> never (other branches, PRs, issues, stars, workflows, deployments)
+#
+# Setup: repo Settings -> Secrets and variables -> Actions -> New secret
+#   name:  DISCORD_CHANGELOG_WEBHOOK
+#   value: the Discord webhook URL of #changelog
+#
+# IMPORTANT: do not ALSO point a repo Settings -> Webhooks entry at the same Discord URL.
+# GitHub sends its own JSON, which Discord only understands at a URL ending in /github, and
+# it cannot filter branches - you would get every dev branch plus duplicates of these.
+name: changelog
+
+on:
+  push:
+    branches: [main]
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      note:
+        description: "Text for a test message"
+        required: false
+        default: "Manual test from the Actions tab"
+
+permissions:
+  contents: read
+
+# One message per push: a second push while one is posting queues instead of racing.
+concurrency:
+  group: changelog
+  cancel-in-progress: false
+
+jobs:
+  post:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Post to #changelog
+        env:
+          DISCORD_CHANGELOG_WEBHOOK: ${{ secrets.DISCORD_CHANGELOG_WEBHOOK }}
+          INPUT_NOTE: ${{ inputs.note }}
+        run: python3 .github/scripts/discord_changelog.py
