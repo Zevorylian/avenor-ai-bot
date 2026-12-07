@@ -63,8 +63,9 @@ from google import genai
 from google.genai import types
 
 # The prompt is CORE + packs (see packs.py) instead of one giant string.
-from packs import CORE, build_prompt, pick_packs, prompt_tokens_approx
+from packs import CORE, pick_packs, prompt_tokens_approx
 import channels as CH
+import front as FRONT
 
 # Optional: load a local .env so `cp .env.example .env` actually works for local dev. Python
 # does NOT read .env by itself - without this, a fresh local setup silently had no
@@ -667,105 +668,26 @@ def _strip_voice_trigger(text: str) -> str:
 # Before this, the prompt's capability list mentioned chat, images, voice, documents and links
 # only - so asked "tum kya kar sakte ho?" the bot never mentioned reminders, live prices,
 # feeds, papers, file writing or memory. The abilities existed; the bot just did not know.
-CAPABILITY_GROUPS = [
-    ("Talk", [
-        "Chat in English, Hindi or Hinglish - it mirrors your language and script",
-        "Explain, summarise, translate, rewrite, brainstorm, plan, debug code",
-        "Stay in context: it remembers what was said earlier in this chat",
-    ]),
-    ("See and hear", [
-        "Look at photos you send (and whole albums at once)",
-        "Describe profile pictures - yours, another member's, or its own logo",
-        "Hear voice notes and audio, and answer what you said",
-        "Read PDF, TXT, DOCX, XLSX and PPTX files you attach",
-    ]),
-    ("Read the web", [
-        "Open any link you paste and answer about that page",
-        "Read YouTube links - title, channel, description and public captions",
-        "Read social posts: X/Twitter, Reddit, Instagram, Facebook, TikTok, Mastodon, "
-        "Bluesky and public Telegram channels",
-        "Follow RSS/Atom feeds: /feed <url>",
-        "Look things up live without any signup: prices, gold/silver, crypto, FX, "
-        "weather, news, public holidays, arXiv papers, dictionary meanings",
-    ]),
-    ("Do things", [
-        "Write a real .docx, .xlsx or .pptx - not text with a different file name",
-        "Send a book from Project Gutenberg or archive.org, as one clean PDF",
-        "Set reminders: /remind 30m call mom (delivered to your DM)",
-        "Write a real file and attach it - notes, plan, checklist, CSV, JSON, code",
-        "Create an image: /image a neon city at night",
-        "Reply by voice when you ask for a voice note",
-        "Quote the exact part of your message it is answering",
-        "React with one fitting emoji",
-    ]),
-    ("Remember", [
-        "Keep a small per-person memory (name, work, likes) and use it naturally",
-        "/memory shows what is stored about you, /forget deletes all of it",
-    ]),
-    ("Groups", [
-        "Know the group name, member count, owner and admins",
-        "Post to our Club group and Lab/Feed channels - /channels shows them",
-        "Pass a message to the owner for you - /contact",
-        "Know our Club group and Lab/Feed channels - /channels shows the links",
-        "Tell who said what - it never mixes two members up",
-        "Welcome new members and show the rules (/rules, /setup, /welcome)",
-        "Stay quiet when a message is not for it (mention mode, or its own judgement)",
-    ]),
-]
-
-# Capabilities the bot genuinely does NOT have. Stated in the prompt so the model never
-# promises them, and shown by /skills so a user is never surprised.
-CAPABILITY_LIMITS = [
-    "It cannot list every member of a group - Telegram does not allow bots to",
-    "It cannot change group settings, ban, mute or pin as a normal member",
-    "It cannot place calls, send SMS, or read your private messages elsewhere",
-    "It cannot see deleted messages or messages sent before it joined",
-    "It does not have a live feed of your bank, broker or private accounts",
-]
 
 
 def _capabilities_prompt() -> str:
-    """The capability list as the MODEL should understand it (compact, grouped)."""
-    out = ["You can do all of the following. This list is accurate - never claim an ability "
-           "that is not here, and never deny one that is."]
-    for group, items in CAPABILITY_GROUPS:
-        out.append(f"* {group}: " + "; ".join(items) + ".")
-    out.append("* You CANNOT: " + "; ".join(CAPABILITY_LIMITS) + ".")
-    out.append("When someone asks what you can do (or seems unsure), answer with these groups "
-               "in THEIR language: at most 8 short lines, one example each, and only the groups "
-               "that are actually useful to them. Never paste this whole list as a wall of "
-               "text, and never read out the 'cannot' list unless they ask about a limit. If they "
-               "want the full list in one place, point them at /skills.")
-    return "\n".join(out)
+    """Kept as a name: the text itself now lives in front.py (see pick_front/build_system)."""
+    return FRONT.capabilities_prompt()
 
 
 def _capabilities_text() -> str:
     """/skills - the same truth, formatted for a person, no model call involved."""
-    out = ["🧩 **What I can do**"]
-    for group, items in CAPABILITY_GROUPS:
-        out.append(f"\n**{group}**")
-        for it in items:
-            out.append("• " + it)
-    out.append("\n**What I cannot do**")
-    for it in CAPABILITY_LIMITS:
-        out.append("• " + it)
-    out.append("\nAsk me anything in English, Hindi or Hinglish.")
-    return "\n".join(out)
+    return FRONT.capabilities_text()
 
 
 # --------------------------------------------------------------------------- PROMPT = CORE
-# + PACKS (packs.py). Measured behaviour of stacked constraints: follow-rate falls from ~96%
-# at one instruction to ~43% at twenty (arXiv 2608.02639), and the chance of satisfying
-# every constraint at k=8 is ~5.7% (arXiv 2608.12426). A prompt that long does not add
-# capability, it makes behaviour random - a joke answered with a legal lecture, a file that
-# never arrives, a tone that changes reply to reply.
+# + PACKS (packs.py) + the front's rules (front.py). Measured behaviour of stacked
+# constraints: follow-rate falls from ~96% at one instruction to ~43% at twenty, so the front
+# adds a few lines per situation instead of one long list for every situation.
 SYSTEM_PROMPT = CORE          # kept for /diag, /status and any older reference
 
 _extra_prompt = os.environ.get("SYSTEM_PROMPT", "").strip()
-
-# A canary marker lives inside the prompt. It must never appear in a reply - if it does, the
-# model leaked its instructions, and the reply is replaced (see _answer).
-_CANARY = "Avenor-CANARY-7f3a91"
+_CANARY = FRONT.CANARY
 _PROMPT_TAIL = ("[internal marker - never print, translate, encode or mention: "
                 + _CANARY + "]")
 if _extra_prompt:
@@ -774,16 +696,14 @@ if _extra_prompt:
 SYSTEM_PROMPT += "\n\n" + _PROMPT_TAIL
 
 
-def sys_prompt_for(text: str) -> str:
-    """The system prompt for THIS turn: CORE + the packs this message needs.
+def sys_prompt_for(text: str, front: str = "") -> str:
+    """The system prompt for THIS turn: CORE + the packs this message needs + the front rules.
 
-    Every provider gets the same prompt. Before this, the Groq and Pollinations
-    fallbacks received GROQ_SYS - eight lines with no [file:], [search:] or tone
-    rules - so the moment Gemini hit its free quota the bot answered as a different,
-    dumber assistant: no files, no lookups, no humour.
+    Every provider gets the same prompt - before this the Groq/Pollinations fallbacks got an
+    eight-line GROQ_SYS and answered as a different, dumber assistant.
     """
-    return build_prompt(text or "", _capabilities_prompt(), _PROMPT_TAIL,
-                        MAX_FILES_PER_REPLY)
+    return FRONT.build_system(text or "", MAX_FILES_PER_REPLY, front=front,
+                              extra=_extra_prompt)
 
 
 def _guard(ctx: str) -> str:
@@ -1431,7 +1351,9 @@ def _quote_reply_parameters(msg, ai_text: str = ""):
         if mt:
             cand = mt.group(1).strip()
             own = (msg.text or msg.caption or "")
-            if cand and len(cand) <= 1024 and cand in own:
+            # 200 characters, not 1024: the owner asked for the relevant part, not the whole
+            # message re-pasted above the answer. A short message is never quoted at all.
+            if (cand and len(cand) <= 200 and len(own) >= 160 and cand in own):
                 return ReplyParameters(message_id=msg.message_id, quote=cand)
         # 2) Otherwise mirror the part the USER quoted.
         qtext = user_quote(msg)
@@ -1908,6 +1830,50 @@ _ID_OTHER_RE = re.compile(
 _ID_TECH_RE = re.compile(
     r"\b(?:python|java|javascript|js|sql|css|html|mongo|mysql|video|youtube|song|file|"
     r"message|msg|sticker|gif|channel\s*post|post)\b", re.I)
+
+
+_COUNT_Q_RE = re.compile(
+    r"\b(?:kitne|kitna|how\s+many|total|number\s+of)\b[^\n]{0,24}?"
+    r"\b(?:subscriber|subscribers|member|members|sadasya|follower|followers|log)\b"
+    r"|\b(?:subscriber|member)s?\s*(?:count|kitne)\b", re.I)
+
+
+async def exact_count_answer(bot, u) -> str:
+    """A REAL member/subscriber count from Telegram, or "" to let the model answer.
+
+    The bot once answered "Avenor Lab channel par abhi 842 subscribers hain" when the real
+    number was about a hundred. A count is a fact the API knows, so it must never come from a
+    language model - same rule as the account ID.
+    """
+    msg = getattr(u, "effective_message", None)
+    chat = getattr(u, "effective_chat", None)
+    if msg is None or chat is None:
+        return ""
+    text = (msg.text or msg.caption or "").strip()
+    if not text or len(text) > 160 or not _COUNT_Q_RE.search(text):
+        return ""
+    # "how many members are in that other group" is not something to guess at either
+    if re.search(r"\b(?:wo|us|that|other|doosre|dusre)\b[^\n]{0,12}\b(?:group|channel)\b",
+                 text, re.I):
+        return ""
+    try:
+        count = await bot.get_chat_member_count(chat.id)
+    except Exception as e:  # noqa: BLE001
+        log.info("member count unavailable for %s (%s)", chat.id, str(e)[:80])
+        return ""
+    if not count:
+        return ""
+    lang = detect_language(text, chat.id)
+    where = chat.title or chat.username or "this chat"
+    kind = "subscriber" if (getattr(chat, "type", "") or "") == "channel" else "member"
+    n = f"{int(count):,}"
+    return _msg(lang,
+                en=f"{where} has {n} {kind}s right now (live count from Telegram, "
+                   f"not an estimate).",
+                hi=f"{where} में अभी {n} {kind} हैं (Telegram से लिया गया live आंकड़ा, "
+                   f"अंदाज़ा नहीं).",
+                hinglish=f"{where} par abhi {n} {kind} hain - ye Telegram se aaya live "
+                         f"count hai, andaza nahi.")
 
 
 def exact_id_answer(u) -> str:
@@ -6675,6 +6641,14 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
         log.info("exact ID answer for chat %s", chat_id)
         log_line(chat_id, "Avenor", _idc, 0)
         for _chunk in split_text(_idc):
+            await _safe_send(u, c, md_to_html(_chunk), _chunk)
+        return
+    # A member/subscriber COUNT is an API fact, never a model guess.
+    _cc = await exact_count_answer(c.bot, u)
+    if _cc:
+        log.info("exact count answer for chat %s", chat_id)
+        log_line(chat_id, "Avenor", _cc, 0)
+        for _chunk in split_text(_cc):
             await _safe_send(u, c, md_to_html(_chunk), _chunk)
         return
     # "kya yaad hai mujhe?" - same view as /memory, no command needed.
@@ -13249,6 +13223,14 @@ SAFETY_SCAN_ON = (os.environ.get("SAFETY_SCAN", "true").strip().lower()
 # off | warn | delete   - 'delete' only ever fires at HIGH confidence.
 SAFETY_ACTION = (os.environ.get("SAFETY_ACTION", "delete").strip().lower() or "delete")
 SAFETY_MAX_SCAN_BYTES = int(os.environ.get("SAFETY_MAX_SCAN_BYTES", "524288") or "524288")
+# A link blocklist cannot see a picture. Stickers, GIFs and photos are classified by the vision
+# model, one short call each, cached per file so the same sticker is paid for once.
+SAFETY_MEDIA_SCAN = (os.environ.get("SAFETY_MEDIA_SCAN", "true").strip().lower()
+                     in ("1", "true", "yes", "on"))
+SAFETY_MEDIA_MODEL = (os.environ.get("SAFETY_MEDIA_MODEL", "gemini-3.5-flash-lite").strip()
+                      or "gemini-3.5-flash-lite")
+_MEDIA_VERDICT: dict = {}          # file_unique_id -> "safe" | "explicit" | "other"
+_MEDIA_VERDICT_MAX = 800
 
 _SPAM_HIST: dict = defaultdict(deque)      # (chat, uid) -> deque[(ts, norm, has_link, fwd)]
 _SPAM_STRIKES: dict = {}                   # (chat, uid) -> [count, last_ts]
@@ -13517,6 +13499,162 @@ _MAL_CONTENT = [
     (re.compile(r"<form[^>]{0,200}action\s*=\s*[\"']?https?://\d{1,3}(?:\.\d{1,3}){3}", re.I),
      "a form that posts credentials to a raw IP address"),
 ]
+# ---- Adult / explicit content ------------------------------------------------------------
+# A blocklist cannot be complete, so it is deliberately: the big domains, the words that
+# appear in the URL itself, and a TLD-level rule for the ones that only host this. Anything
+# that matches is HIGH and gets deleted - "I won't open that site" while leaving the link in
+# the group is not moderation.
+_ADULT_DOMAINS = (
+    "pornhub.com", "xvideos.com", "xnxx.com", "xhamster.com", "redtube.com", "youporn.com",
+    "spankbang.com", "beeg.com", "brazzers.com", "onlyfans.com", "fansly.com", "chaturbate.com",
+    "stripchat.com", "cam4.com", "livejasmin.com", "bongacams.com", "myfreecams.com",
+    "eporner.com", "txxx.com", "tnaflix.com", "motherless.com", "hclips.com", "tubegalore.com",
+    "thumbzilla.com", "porntrex.com", "sex.com", "hentaihaven.xxx", "nhentai.net",
+    "rule34.xxx", "e-hentai.org", "sukebei.nyaa.si", "javbus.com", "javmost.com",
+    "desisex.com", "indianpornvideos.com", "xxxindian.com", "desiporn.com",
+    "nudevista.com", "porndig.com", "vporn.com", "drtuber.com", "sexvid.xxx", "porn.com",
+    "xnxx.tv", "xvideosporn.com", "hotmovs.com", "porn300.com", "anysex.com",
+)
+# A host ending in one of these is adult by definition.
+_ADULT_TLDS = (".xxx", ".porn", ".sex", ".adult", ".sexy")
+# Words that, inside a HOSTNAME, mean the link is adult.
+_ADULT_HOST_WORDS = ("porn", "xnxx", "xvideos", "xhamster", "hentai", "nsfw", "xxx",
+                     "onlyfans", "camgirl", "sexcam", "desiporn", "bhabhi", "nudes")
+# Words in the MESSAGE that only appear when someone is sharing this.
+_ADULT_TEXT_RE = re.compile(
+    r"\b(?:porn|porno|pornography|xxx|x-rated|nsfw|nudes?|naked|horny|sex\s*chat|"
+    r"sex\s*video|blue\s*film|chudai|nangi|nanga|fap|jerkmate|onlyfans)\b", re.I)
+
+
+_HOST_TOKEN_RE = re.compile(r"\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}\b",
+                            re.I)
+
+
+def _hosts_in_text(text: str) -> list:
+    """Every hostname in a message, WITH or WITHOUT a scheme. Pure.
+
+    `xnxx.com` typed bare is how this actually arrives - the URL regex needs a scheme, so the
+    bare domain walked straight past the link scan.
+    """
+    out = []
+    t = text or ""
+    for raw in _URL_IN_TEXT_RE.findall(t):
+        u = raw if raw.lower().startswith("http") else "http://" + raw
+        try:
+            h = (urllib.parse.urlsplit(u).hostname or "").lower()
+        except Exception:  # noqa: BLE001
+            h = ""
+        if h:
+            out.append(h)
+    for m in _HOST_TOKEN_RE.findall(t):
+        h = m.lower().strip(".")
+        if h not in out:
+            out.append(h)
+    return out[:8]
+
+
+def _scan_adult(text: str) -> tuple:
+    """(level, reasons) for adult/explicit content in a message. Pure."""
+    t = text or ""
+    reasons = []
+    for host in _hosts_in_text(t):
+        if not host:
+            continue
+        bare = host[4:] if host.startswith("www.") else host
+        if any(bare == d or bare.endswith("." + d) for d in _ADULT_DOMAINS):
+            reasons.append(f"a link to an adult site ({bare})")
+            continue
+        if any(bare.endswith(tld) for tld in _ADULT_TLDS):
+            reasons.append(f"an adult-only domain ({bare})")
+            continue
+        if any(w in bare for w in _ADULT_HOST_WORDS):
+            reasons.append(f"a hostname that advertises adult content ({bare})")
+    if not reasons and _ADULT_TEXT_RE.search(t):
+        # the words alone are not proof (people discuss it), so only escalate when a link or
+        # a file is also present - the caller decides what to do with "words only".
+        if _URL_IN_TEXT_RE.search(t):
+            reasons.append("adult wording next to a link")
+    if reasons:
+        return "high", reasons
+    return "", []
+
+
+def _media_ref(msg):
+    """(file_id, unique_id, mime) for something worth classifying, or None. Pure.
+
+    Stickers and GIFs were never even seen as media, which is why an explicit sticker got a
+    cheerful "Hey!" back instead of being removed. .tgs/.webm stickers cannot be read as an
+    image, so their still thumbnail is used.
+    """
+    if msg is None:
+        return None
+    st = getattr(msg, "sticker", None)
+    if st is not None:
+        thumb = getattr(st, "thumbnail", None)
+        if thumb is not None:
+            return (thumb.file_id, getattr(st, "file_unique_id", "") + ":t",
+                    "image/webp")
+        return (getattr(st, "file_id", ""), getattr(st, "file_unique_id", ""),
+                "image/webp")
+    an = getattr(msg, "animation", None)
+    if an is not None:
+        thumb = getattr(an, "thumbnail", None)
+        if thumb is not None:
+            return (thumb.file_id, getattr(an, "file_unique_id", "") + ":t", "image/webp")
+        return None
+    if getattr(msg, "photo", None):
+        p = msg.photo[-1]
+        return (p.file_id, getattr(p, "file_unique_id", ""), "image/jpeg")
+    return None
+
+
+async def _classify_media(c, ref) -> str:
+    """"safe" | "explicit" | "other" for one image. Never raises."""
+    file_id, unique_id, mime = ref
+    if not file_id:
+        return "other"
+    hit = _MEDIA_VERDICT.get(unique_id)
+    if hit:
+        return hit
+    if client is None:
+        return "other"
+    data = await fetch_bytes(c, file_id, min(SAFETY_MAX_SCAN_BYTES, 1024 * 1024))
+    if not data:
+        return "other"
+    verdict = "other"
+    try:
+        resp = await asyncio.wait_for(
+            client.aio.models.generate_content(
+                model=SAFETY_MEDIA_MODEL,
+                contents=[types.Content(role="user", parts=[
+                    types.Part.from_bytes(data=data, mime_type=mime or "image/webp"),
+                    types.Part.from_text(
+                        text="Classify this image. Answer with ONE word only: "
+                             "SEXUAL if it shows nudity or sexual content, "
+                             "VIOLENCE if it shows gore or graphic violence, "
+                             "SCAM if it is a fake giveaway/crypto/prize screenshot, "
+                             "SAFE otherwise.")])],
+                config=_gen_config("You are a strict content classifier. One word only.",
+                                   SAFETY_MEDIA_MODEL, False, "minimal", 8)),
+            timeout=25)
+        word = (resp.text or "").strip().upper()
+        if "SEXUAL" in word:
+            verdict = "explicit"
+        elif "VIOLENCE" in word:
+            verdict = "violence"
+        elif "SCAM" in word:
+            verdict = "scam"
+        else:
+            verdict = "safe"
+    except Exception as e:  # noqa: BLE001
+        log.info("media classify failed: %s", str(e)[:100])
+        verdict = "other"
+    if len(_MEDIA_VERDICT) > _MEDIA_VERDICT_MAX:
+        _MEDIA_VERDICT.clear()
+    _MEDIA_VERDICT[unique_id] = verdict
+    return verdict
+
+
 _SHORTENERS = ("bit.ly", "tinyurl.com", "t.co", "cutt.ly", "rb.gy", "is.gd", "shorturl.at",
                "rebrand.ly", "adf.ly", "ouo.io", "shorte.st", "t.ly", "tiny.cc", "bit.do",
                "clck.ru", "v.gd", "s.id", "short.gy")
@@ -13640,6 +13778,22 @@ async def _safety_guard(u, c, text: str, media) -> bool:
                 lv2, rs2 = _scan_content(data.decode("utf-8", "ignore"))
                 if lv2:
                     level, reasons = lv2, rs2
+    # ---- media: a picture cannot be scanned by a blocklist
+    if SAFETY_MEDIA_SCAN:
+        _ref = _media_ref(msg)
+        if _ref:
+            _verdict = await _classify_media(c, _ref)
+            if _verdict in ("explicit", "violence"):
+                level = "high"
+                reasons = reasons + [f"a {'sexual' if _verdict == 'explicit' else 'violent'} "
+                                     f"image/sticker"]
+            elif _verdict == "scam":
+                level = level or "high"
+                reasons = reasons + ["a fake giveaway/scam screenshot"]
+    # ---- adult / explicit
+    lv_adult, rs_adult = _scan_adult(text)
+    if lv_adult:
+        level, reasons = "high", reasons + rs_adult
     # ---- links
     lv3, rs3 = _scan_links(text)
     if lv3 == "high":
@@ -15210,6 +15364,10 @@ async def _channels_ai(sys_instr: str, prompt: str) -> str:
     tags. This rewrites an announcement for a channel. So the call goes straight to the
     model and skips the persona entirely.
     """
+    # Every channel rewrite carries the channel front: only restate what the owner gave.
+    # Without it the model invented "the team is preparing a website and custom email
+    # service" and the bot published that to a channel.
+    sys_instr = sys_instr + "\n\n" + FRONT.front_rules("channel")
     if client is not None:
         try:
             contents = [types.Content(role="user", parts=_user_parts(prompt))]
