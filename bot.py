@@ -1838,6 +1838,32 @@ _COUNT_Q_RE = re.compile(
     r"|\b(?:subscriber|member)s?\s*(?:count|kitne)\b", re.I)
 
 
+_NAMED_CHATS = {"lab": ("lab", "channel"), "feed": ("feed", "channel"),
+                "club": ("club", "group")}
+
+
+def _named_count_target(text: str, chat):
+    """(target, label) for a count question, or (None, "").
+
+    Pure. "Avenor Lab", "lab", "@AvenorLab", "club" resolve to the configured handles, so the
+    answer is the real subscriber count of THAT chat even when the question is asked in a DM.
+    Without a named target it falls back to the current chat - and never in a private chat,
+    where the "chat" is one person and the count would be 1.
+    """
+    t = (text or "").lower()
+    handles = {"lab": CH.LAB, "feed": CH.FEED, "club": CH.CLUB}
+    for key, handle in handles.items():
+        if not handle:
+            continue
+        if (re.search(r"\b" + re.escape(handle.lower()) + r"\b", t)
+                or re.search(r"\b" + key + r"\b", t)):
+            return "@" + CH.norm_handle(handle), handle
+    ctype = (getattr(chat, "type", "") or "")
+    if ctype in ("group", "supergroup", "channel"):
+        return chat.id, ""
+    return None, ""
+
+
 async def exact_count_answer(bot, u) -> str:
     """A REAL member/subscriber count from Telegram, or "" to let the model answer.
 
@@ -1852,20 +1878,27 @@ async def exact_count_answer(bot, u) -> str:
     text = (msg.text or msg.caption or "").strip()
     if not text or len(text) > 160 or not _COUNT_Q_RE.search(text):
         return ""
-    # "how many members are in that other group" is not something to guess at either
-    if re.search(r"\b(?:wo|us|that|other|doosre|dusre)\b[^\n]{0,12}\b(?:group|channel)\b",
-                 text, re.I):
+    # Which chat is being asked about? In a DM the chat IS the person, so asking
+    # "Avenor Lab me kitne members hain" used to call get_chat_member_count on the USER and
+    # return nothing. A named target wins over the current chat.
+    target, label = _named_count_target(text, chat)
+    if target is None:
         return ""
     try:
-        count = await bot.get_chat_member_count(chat.id)
+        count = await bot.get_chat_member_count(target)
     except Exception as e:  # noqa: BLE001
-        log.info("member count unavailable for %s (%s)", chat.id, str(e)[:80])
+        log.info("member count unavailable for %s (%s)", target, str(e)[:80])
         return ""
     if not count:
         return ""
     lang = detect_language(text, chat.id)
-    where = chat.title or chat.username or "this chat"
-    kind = "subscriber" if (getattr(chat, "type", "") or "") == "channel" else "member"
+    where = label or chat.title or chat.username or "this chat"
+    # Lab and Feed are channels (subscribers); Club is a group (members).
+    if label:
+        _is_channel = CH.norm_handle(label) != CH.norm_handle(CH.CLUB)
+    else:
+        _is_channel = (getattr(chat, "type", "") or "") == "channel"
+    kind = "subscriber" if _is_channel else "member"
     n = f"{int(count):,}"
     return _msg(lang,
                 en=f"{where} has {n} {kind}s right now (live count from Telegram, "
@@ -2757,6 +2790,10 @@ _CORRECTION_RE = re.compile(
     r"\b(?:galat|wrong|incorrect|aisa\s+nahi|aise\s+nahi|aisi\s+nahi|matlab|"
     r"i\s+meant|not\s+what|phir\s+se|dobara|samajh\s+nahi|samjha\s+nahi|"
     r"answer\s+nahi|repeat\s+kar)\b", re.I)
+_NOTHING_RE = re.compile(
+    r"\b(?:kuch\s+nahi\s+(?:mila|aaya|aya|dikha)|mila\s+nahi|nahi\s+mila|"
+    r"kuch\s+nahi\s+aya|didn'?t\s+(?:get|receive|arrive)|not\s+received|"
+    r"no\s+file|file\s+nahi\s+(?:aayi|mili)|attachment\s+nahi)\b", re.I)
 _THANKS_RE = re.compile(
     r"\b(?:thanks|thank\s+you|thx|shukriya|dhanyavad|dhanyawad|perfect|"
     r"sahi\s+hai|sahi\s+bola|badhiya|badiya|mast|acha\s+laga|great|nice|"
@@ -6643,6 +6680,34 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
         for _chunk in split_text(_idc):
             await _safe_send(u, c, md_to_html(_chunk), _chunk)
         return
+    # "mujhe kuch nahi mila" - the bot used to re-run the model, which produced the SAME
+    # answer again (and once invented "files generate separately"). A complaint about
+    # delivery is not a new question, so it gets a factual line about what was actually sent
+    # and no model call at all.
+    if _NOTHING_RE.search(text or ""):
+        _last = ""
+        for _who, _txt, _ts in reversed(list(CHAT_LOG.get(chat_id) or [])):
+            if _who != "Avenor":
+                continue
+            _last = _txt or ""
+            break
+        if _last:
+            log.info("nothing-received complaint in %s - answering without the model", chat_id)
+            _head = " ".join(_last.split())[:160]
+            _ans = _msg(detect_language(text, chat_id),
+                        en="I did send this last time:\n\n" + _head +
+                           "\n\nIf the file or attachment did not arrive, say "
+                           "'file dobara bhejo' and I will build it again.",
+                        hi="पिछली बार मैंने यही भेजा था:\n\n" + _head +
+                           "\n\nफ़ाइल नहीं पहुँची हो तो 'file dobara bhejo' लिखिए, "
+                           "मैं दोबारा बना कर भेज दूँगा.",
+                        hinglish="Pichhli baar maine yahi bheja tha:\n\n" + _head +
+                                 "\n\nFile/attachment nahi aayi ho to 'file dobara bhejo' "
+                                 "likho, main dobara bana ke bhej dunga.")
+            log_line(chat_id, "Avenor", _ans, 0)
+            for _chunk in split_text(_ans):
+                await _safe_send(u, c, md_to_html(_chunk), _chunk)
+            return
     # A member/subscriber COUNT is an API fact, never a model guess.
     _cc = await exact_count_answer(c.bot, u)
     if _cc:
@@ -13752,6 +13817,31 @@ def _scan_links(text: str) -> tuple:
     return "", []
 
 
+_URL_LIKE_RE = re.compile(r"\b(?:[a-z0-9-]+\.)+[a-z]{2,24}\b|https?://\S+", re.I)
+
+
+def _public_category(what: str) -> str:
+    """A safe, public label for a removal. Never contains the domain or the link. Pure.
+
+    Deleting a porn link and then printing the domain in the notice is not moderation - it
+    puts the site back in front of everyone who can read the notice.
+    """
+    w = (what or "").lower()
+    if "adult" in w or "sexual" in w or "explicit" in w:
+        return "adult content"
+    if "violen" in w or "gore" in w:
+        return "violent content"
+    if "phishing" in w or "credential" in w or "wallet" in w or "seed" in w or "login" in w:
+        return "a phishing/scam link"
+    if "executable" in w or "malware" in w or "payload" in w or "iframe" in w or "shell" in w:
+        return "a malicious file or link"
+    if "ip address" in w:
+        return "a suspicious link"
+    if "spam" in w or "flood" in w:
+        return "spam"
+    return "a message that breaks the group rules"
+
+
 async def _safety_guard(u, c, text: str, media) -> bool:
     """True when the message was removed for being malicious (caller must not answer)."""
     chat = getattr(u, "effective_chat", None)
@@ -13821,13 +13911,17 @@ async def _safety_guard(u, c, text: str, media) -> bool:
         except Exception as e:  # noqa: BLE001
             log.info("safety delete failed: %s", str(e)[:100])
     lang = detect_language(text, chat.id)
+    # The notice is PUBLIC. The reason string contains the domain that was removed, so the old
+    # notice re-published the very link it deleted ("...an adult site (xnxx.com)"). The public
+    # line carries a category and nothing else; the exact reason goes to the owner in the DM.
+    cat = _public_category(what)
     notice = _msg(lang,
-                  en=f"🛡 Removed a message from {who}: it looks malicious ({what}). "
-                     f"If this was a mistake, an admin can re-post it.",
-                  hi=f"🛡 {who} का message हटाया गया: यह malicious लग रहा है ({what}). "
-                     f"गलती से हुआ हो तो admin दोबारा भेज सकता है.",
-                  hinglish=f"🛡 {who} ka message hataya - ye malicious lag raha hai ({what}). "
-                           f"Galti se hua ho to admin dobara bhej sakta hai.")
+                  en=f"🛡 Removed a message from {who} ({cat}). If this was a mistake, "
+                     f"an admin can re-post it.",
+                  hi=f"🛡 {who} का message हटाया गया ({cat}). गलती से हुआ हो तो admin "
+                     f"दोबारा भेज सकता है.",
+                  hinglish=f"🛡 {who} ka message hataya gaya ({cat}). Galti se hua ho to "
+                           f"admin dobara bhej sakta hai.")
     try:
         sent = await c.bot.send_message(chat_id=chat.id, text=notice)
         _spawn(_self_delete(c.bot, chat.id, sent.message_id, 30))
