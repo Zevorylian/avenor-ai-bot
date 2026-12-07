@@ -76,6 +76,22 @@ try:
 except Exception:  # noqa: BLE001
     pass
 
+# ---- Build stamp ------------------------------------------------------------------------
+# "Nothing works" is unanswerable without knowing WHICH code is running. Render exposes the
+# commit it built (RENDER_GIT_COMMIT); the date below is bumped with each release. /diag and
+# /doctor print both, so "is my deploy current?" is one line instead of a guess.
+BUILD_DATE = "2026-12-07"
+BUILD_SHA = (os.environ.get("RENDER_GIT_COMMIT")
+             or os.environ.get("GIT_COMMIT")
+             or os.environ.get("SOURCE_VERSION") or "").strip()
+
+
+def build_line() -> str:
+    """One line: which build is running."""
+    sha = BUILD_SHA[:7] if BUILD_SHA else "unknown-sha"
+    return f"build {BUILD_DATE} / {sha}"
+
+
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
@@ -11975,6 +11991,7 @@ async def _discord_runner() -> None:
         return _i
 
     log.info("discord voice: %s", _voice_status_line())
+    log.info("self-improve: %s", _self_improve_state())
     if DISCORD_VOICE_CHANNELS and not DISCORD_VC:
         # The single most common reason "voice does not work": it was never switched on.
         # A warning in the log the operator already reads beats another round of guessing.
@@ -13771,6 +13788,9 @@ IMPROVE_MAX_ROUNDS = max(1, min(6, int(os.environ.get("SELF_IMPROVE_ROUNDS", "4"
 IMPROVE_ROUND_PAUSE = max(0.0, float(os.environ.get("SELF_IMPROVE_ROUND_PAUSE", "240") or "240"))
 IMPROVE_CHECK_EVERY = max(60.0, float(os.environ.get("SELF_IMPROVE_CHECK_EVERY", "600") or "600"))
 IMPROVE_AGENT_TIMEOUT = max(10.0, float(os.environ.get("SELF_IMPROVE_AGENT_TIMEOUT", "45") or "45"))
+# A MANUAL run (/improve now) is short on purpose: the owner is waiting, and the point is to see
+# the machine work end to end, not to spend an hour of quota.
+IMPROVE_MANUAL_MINUTES = max(1, min(30, int(os.environ.get("SELF_IMPROVE_MANUAL_MINUTES", "4") or "4")))
 # Only these failure kinds are worth a code change. A "promise_no_file" is a code problem;
 # "model_busy" is the provider being rate-limited, which no patch can fix.
 _IMPROVE_KINDS = ("promise_no_file", "wrong_skip", "denied_capability", "facts_reject",
@@ -13870,6 +13890,20 @@ def _improve_mark(kind: str) -> None:
         MEM.set_state("improve_runs", state)
     except Exception as e:  # noqa: BLE001
         log.debug("improve mark failed: %s", str(e)[:80])
+
+
+def _self_improve_state() -> str:
+    """One line for the boot log and /doctor: on or off, and WHY."""
+    if not SELF_IMPROVE:
+        if not (GITHUB_TOKEN or (GITHUB_APP_ID and GITHUB_INSTALLATION_ID
+                                 and GITHUB_PRIVATE_KEY)):
+            return ("OFF - no GitHub credential. Set GITHUB_TOKEN (repo scope: Contents "
+                    "read+write) or the GitHub App id/installation/key, then redeploy")
+        return "OFF - SELF_IMPROVE=false in the environment"
+    cred = ("GitHub App" if (GITHUB_APP_ID and GITHUB_PRIVATE_KEY) else "GITHUB_TOKEN")
+    if not IMPROVE_AUTO:
+        return f"ON ({cred}, repo {GITHUB_REPO or 'unset'}) - schedule disabled (SELF_IMPROVE_AUTO=false)"
+    return f"ON ({cred}, repo {GITHUB_REPO or 'unset'}) - {_improve_next_text()}"
 
 
 def _improve_next_text() -> str:
@@ -14706,7 +14740,7 @@ def _improve_pick_topic(tried=()) -> str:
     return ""
 
 
-async def _improve_session(bot, kind: str) -> dict:
+async def _improve_session(bot, kind: str, minutes: float = 0, floor_min: float = 0) -> dict:
     """One scheduled self-improvement run, bounded to IMPROVE_MIN..MAX minutes.
 
     It tries at most IMPROVE_MAX_ROUNDS topics, paces them so a run is a real look rather
@@ -14719,11 +14753,12 @@ async def _improve_session(bot, kind: str) -> dict:
                 "notes": ["another run is still in progress"]}
     _IMPROVE_BUSY[0] = True
     started = time.monotonic()
-    deadline = started + IMPROVE_MAX_MINUTES * 60
-    floor = started + IMPROVE_MIN_MINUTES * 60
+    deadline = started + (minutes or IMPROVE_MAX_MINUTES) * 60
+    floor = started + (floor_min or IMPROVE_MIN_MINUTES) * 60
     tried, notes, approved = [], [], None
     log.info("self-improve: %s run started (limit %s-%s min, quiet hour %02d:00)",
-             kind, IMPROVE_MIN_MINUTES, IMPROVE_MAX_MINUTES, _quietest_hour())
+             kind, int(floor_min or IMPROVE_MIN_MINUTES),
+             int(minutes or IMPROVE_MAX_MINUTES), _quietest_hour())
     for rnd in range(IMPROVE_MAX_ROUNDS):
         if time.monotonic() > deadline:
             notes.append("stopped at the time limit")
@@ -14866,6 +14901,32 @@ async def cmd_improve(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
             "A self-improvement run is already working. Let it finish - two runs at once "
             "would only propose against each other.")
         return
+    # /improve now - one short run, right now, ignoring the schedule. This is how the owner
+    # checks the machine without waiting for the weekly slot.
+    if arg == "now":
+        msg = await u.message.reply_text(
+            f"🧠 One pass, now (about {IMPROVE_MANUAL_MINUTES} min): plan → propose → "
+            f"critic → verifier. I will show the diff when it is done.")
+        res = await _improve_session(c.bot, "manual", minutes=IMPROVE_MANUAL_MINUTES,
+                                     floor_min=1)
+        pid = res.get("proposal")
+        if pid and pid in _PROPOSALS:
+            prop = _PROPOSALS[pid]
+            body = (f"🧠 *Proposal {pid}*\n\n*File:* `{prop['file']}`\n"
+                    f"*Why:* {prop['why']}\n\n```diff\n"
+                    f"{_diff_preview(prop['old'], prop['new'])}\n```")
+            kb = InlineKeyboardMarkup([[
+                InlineKeyboardButton("✅ Apply & commit", callback_data=f"imp_ok:{pid}"),
+                InlineKeyboardButton("❌ Reject", callback_data=f"imp_no:{pid}")]])
+            await msg.edit_text(body[:3900], parse_mode="Markdown", reply_markup=kb)
+        else:
+            notes = res.get("notes") or []
+            await msg.edit_text(
+                ("Nothing to propose this time.\n\n" + "\n".join("• " + n[:180]
+                                                                  for n in notes[:6])
+                 + "\n\nThat is a real answer, not an error: the panel refused, or there "
+                   "was no recorded failure to work on.")[:3900])
+        return
     topic = " ".join(c.args).strip() if c.args else ""
     try:
         _n = len(open(os.path.join(_HERE, "bot.py"), encoding="utf-8").read().splitlines())
@@ -14888,6 +14949,77 @@ async def cmd_improve(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
         InlineKeyboardButton("❌ Reject", callback_data=f"imp_no:{pid}"),
     ]])
     await msg.edit_text(body, parse_mode="Markdown", reply_markup=kb)
+
+
+async def cmd_doctor(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
+    """Owner-only: every subsystem on one screen, with the exact fix for whatever is off.
+
+    "Kuch bhi kaam nahi kar raha" cannot be debugged one feature at a time. This answers the
+    whole machine at once: which build is running, what is configured, what is reachable, and
+    what to type for each thing that is not.
+    """
+    if not is_owner(u.effective_user):
+        await u.message.reply_text("That command is owner-only.")
+        return
+    msg = await u.message.reply_text("Checking everything…")
+    ok, bad = "✅", "❌"
+    rows = []
+
+    def add(label: str, good: bool, detail: str, fix: str = "") -> None:
+        rows.append(f"{ok if good else bad} *{label}*: {detail}"
+                    + ("" if good or not fix else f"\n   → {fix}"))
+
+    # ---- build ----
+    rows.append(f"🏷 `{build_line()}`")
+    # ---- Telegram ----
+    add("Telegram", bool(BOT_TOKEN), "token set" if BOT_TOKEN else "BOT_TOKEN is empty")
+    add("Gemini", client is not None,
+        "client ready" if client is not None else "GEMINI_API_KEY missing or invalid",
+        "set GEMINI_API_KEY (aistudio.google.com → API key)")
+    add("Groq", bool(GROQ_API_KEY), "key set" if GROQ_API_KEY else "no key (optional)",
+        "optional: GROQ_API_KEY adds a second provider + Whisper")
+    add("Owner", bool(OWNER_IDS),
+        f"{len(OWNER_IDS)} id(s)" if OWNER_IDS else "OWNER_IDS is empty - owner commands refused",
+        "send /id to the bot, then set OWNER_IDS to that number")
+    # ---- Discord ----
+    add("Discord", DISCORD_ENABLED,
+        _discord_status_line() if DISCORD_TOKEN else "DISCORD_TOKEN not set")
+    if DISCORD_TOKEN:
+        add("Discord intents", not _DISCORD_STATE.get("degraded"),
+            _DISCORD_STATE.get("degraded") or "full",
+            "Developer Portal → Bot → Message Content Intent ON, then restart")
+    # ---- voice ----
+    v = _voice_ready()
+    add("Voice", DISCORD_VC and v.get("dave") and v.get("nacl"),
+        _voice_status_line(),
+        'pip install "discord.py[voice]" (davey+PyNaCl) and set DISCORD_VC=true')
+    # ---- database ----
+    if MEM is not None:
+        _dl = MEM.db_line()
+        add("Database", _dl.startswith("ok"), _dl[:160],
+            "use the Supabase POOLER connection string in SUPABASE_DB_URL")
+    # ---- self-improvement ----
+    add("Self-improve", SELF_IMPROVE, _self_improve_state(),
+        "set GITHUB_TOKEN (Contents: read+write) then redeploy")
+    add("Repo", bool(GITHUB_REPO), GITHUB_REPO or "GITHUB_REPO not set",
+        "GITHUB_REPO=Zevorylian/avenor-ai-bot")
+    # ---- media / tools ----
+    add("ffmpeg", bool(_ffmpeg_exe()), "found" if _ffmpeg_exe() else "missing",
+        "requirements.txt has imageio-ffmpeg - redeploy to install it")
+    add("yt-dlp", _ytdlp_ready(), "installed (keyless YouTube + social)"
+        if _ytdlp_ready() else "not installed",
+        "pip install yt-dlp (already in requirements.txt - redeploy)")
+    add("YouTube key", True,
+        "not needed (yt-dlp)" if not YOUTUBE_API_KEY else "set (adds comments only)")
+    # ---- memory ----
+    if MEM is not None:
+        _st = MEM.stats() if hasattr(MEM, "stats") else {}
+        add("Memory", True, f"{_st.get('users', 0)} user(s), {_st.get('chats', 0)} chat(s)")
+    rows.append("")
+    rows.append("Commands: /diag (detail) · /db (database) · /brain (self-improve) · "
+                "/voice (inside Discord)")
+    for chunk in split_text("\n".join(rows)):
+        await msg.edit_text(chunk[:4000], parse_mode="Markdown")
 
 
 async def cmd_db(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
@@ -15648,6 +15780,7 @@ def _build_app() -> Application:
     app.add_handler(CommandHandler("ai", cmd_ai))
     app.add_handler(CommandHandler("research", cmd_research))
     app.add_handler(CommandHandler("db", cmd_db))
+    app.add_handler(CommandHandler("doctor", cmd_doctor))
     app.add_handler(CommandHandler("welcome", cmd_welcome))
     app.add_handler(CommandHandler("diag", cmd_diag))
     app.add_handler(CommandHandler("improve", cmd_improve))

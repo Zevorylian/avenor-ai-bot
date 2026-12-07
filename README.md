@@ -176,7 +176,13 @@ everything else lives behind `/menu` buttons or plain language.
 **Everyone** — `/start` `/menu` `/help` `/privacy` `/memory` `/reminders` `/forget` `/voice` `/id`
 `/skills`
 
-**Owner** — the ten above, plus `/brain` `/improve` `/diag` `/db`
+**Owner** — the ten above, plus `/doctor` `/diag` `/db` `/brain` `/improve`
+
+`/doctor` is the one to run first when something feels broken: one line per subsystem
+(Telegram, Gemini, Groq, Discord, intents, voice, database, self-improvement, repo, ffmpeg,
+yt-dlp, memory), each with the exact fix, plus the **build stamp** so "is my deploy current?"
+is answered, not guessed. `/improve now` runs one short self-improvement pass immediately
+instead of waiting for the weekly slot.
 
 Nothing else needs a command:
 
