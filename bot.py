@@ -670,11 +670,6 @@ def _strip_voice_trigger(text: str) -> str:
 # feeds, papers, file writing or memory. The abilities existed; the bot just did not know.
 
 
-def _capabilities_prompt() -> str:
-    """Kept as a name: the text itself now lives in front.py (see pick_front/build_system)."""
-    return FRONT.capabilities_prompt()
-
-
 def _capabilities_text() -> str:
     """/skills - the same truth, formatted for a person, no model call involved."""
     return FRONT.capabilities_text()
@@ -1145,6 +1140,42 @@ def _stash_maker(stash: list):
     return _keep
 
 
+# Anything meant to be copied (a draft message, caption, bio, announcement, email) must come
+# back inside a fenced block, because Telegram renders ``` as <pre> - one tap to copy. The model
+# kept writing drafts inside "quotation marks", which cannot be copied as a block and look like
+# a quote of someone else's words.
+_DRAFT_ASK_RE = re.compile(
+    r"\b(?:draft|template|message|caption|bio|announcement|email|mail|post|sms|"
+    r"likh\s*kar\s*do|likh\s*do|likhdo|likho|copy|paste|wordings?|wording)\b", re.I)
+_DRAFT_LEAD_RE = re.compile(r"^\s*(?:ye\s+raha|ye\s+hai|here\s+is|draft\s*:)",
+                            re.I)
+_DRAFT_QUOTED_RE = re.compile(r'"([^"]{60,2000})"|\u201c([^\u201d]{60,2000})\u201d', re.S)
+
+
+def _draft_to_block(md: str, user_text: str = "") -> str:
+    """Turn a draft that the model wrapped in quotes into a fenced COPY block. Pure.
+
+    Only fires when the person asked for something copyable (or the answer announces a draft)
+    AND there is no fence already, so an ordinary quoted sentence is left alone.
+    """
+    body = md or ""
+    if "```" in body:
+        return body                      # the model already used a block - nothing to do
+    asked = bool(_DRAFT_ASK_RE.search(user_text or "")) or bool(_DRAFT_LEAD_RE.match(body))
+    if not asked:
+        return body
+    m = _DRAFT_QUOTED_RE.search(body)
+    if not m:
+        return body
+    quoted = (m.group(1) or m.group(2) or "").strip()
+    if not quoted:
+        return body
+    # A draft is rarely one line: keep its line breaks, drop a stray trailing quote artefact.
+    quoted = quoted.replace("\\n", "\n").rstrip()
+    fenced = "```\n" + quoted + "\n```"
+    return body[:m.start()] + fenced + body[m.end():]
+
+
 def md_to_html(text: str) -> str:
     """Convert the model's Markdown into the HTML subset Telegram actually supports:
     <b> <i> <s> <code> <pre> <blockquote> <tg-spoiler>.
@@ -1239,16 +1270,30 @@ def split_text(text: str, limit: int = None) -> list:
     # at the end of this chunk and RE-OPEN it at the start of the next, so the reader
     # never sees a stray '**' or backtick.
     out, carry = [], []
+    fence_open = False
     for p in parts:
         if carry and len("".join(carry)) + len(p) <= limit:
             p = "".join(carry) + p
-        opened = [mk for mk in ("**", "~~", "||", "`") if p.count(mk) % 2 == 1]
+        if fence_open:
+            p = "```\n" + p          # re-open the block that the previous chunk cut
+        # A ``` fence split across two messages loses its copy block entirely: md_to_html only
+        # sees a complete fence, so the reader gets raw ``` instead of a copy button. Close the
+        # fence here, remember that it continues, and re-open it at the top of the next chunk.
+        _fences = p.count("```")
+        continues = (_fences % 2 == 1)
+        if continues and len(p) + 4 <= limit:
+            p = p.rstrip() + "\n```"
+        elif continues:
+            continues = False          # no room to close it; a stray fence is worse than none
+        opened = [] if (continues or _fences) else [
+            mk for mk in ("**", "~~", "||", "`") if p.count(mk) % 2 == 1]
         add = "".join(opened)
         if add and len(p) + len(add) <= limit:      # only close if it still fits
             p = p + add
         else:
             opened = []
-        carry = opened
+        fence_open = continues
+        carry = [] if continues else opened
         out.append(p)
     return out
 
@@ -7262,6 +7307,13 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
 
             # ---- PROMISE GUARD ---------------------------------------------------
             # Runs for every turn, not only jokes: a promise-only reply is never useful.
+            # A DRAFT MUST BE COPIABLE: fence it so Telegram draws a <pre> block with a copy
+            # action, instead of leaving it in "quotes" that cannot be copied cleanly.
+            if ans:
+                _ans_block = _draft_to_block(ans, text)
+                if _ans_block != ans:
+                    log.info("draft turned into a copy block for chat %s", chat_id)
+                    ans = _ans_block
             if ans and _PROMISE_ONLY_RE.match((ans or "").strip()):
                 ans = await _no_promise_fix(chat_id, text, lang, image, audio, doc)
                 _signal(u.effective_user.id, "promise_guard")

@@ -90,7 +90,17 @@ QUOTE POLICY (Telegram's "quote" on a reply)
   paraphrase. Telegram rejects a reply whose quote is not an exact substring, so a wrong quote
   means the whole answer is never sent.
 - Do NOT quote a short message, a command, a greeting, a one-line question, or when you answer
-  the whole message. Quoting everything is noise; quoting nothing is right most of the time."""
+  the whole message. Quoting everything is noise; quoting nothing is right most of the time.
+
+COPY BLOCK (this is how a draft must be delivered)
+- ANY text the person is meant to copy and send somewhere - a message for a friend, a caption,
+  a bio, an announcement, an email, a bio, a template - goes inside a ``` fenced block.
+  Telegram draws that as a monospace block with a copy action: one tap and it is on the
+  clipboard.
+- NEVER wrap a draft in "quotation marks". Quotes look like you are quoting someone else, they
+  cannot be copied as a block, and the person has to select it by hand.
+- One block per draft, the whole draft inside it, nothing left outside. Say what it is in one
+  line above the block, then stop - do not repeat the draft in the chat as well."""
 
 # Per-front rules. `when` is documentation for a human; the router below is the code.
 FRONTS = {

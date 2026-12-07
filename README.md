@@ -516,6 +516,11 @@ Every front also carries the same five hard rules, each earned from a real failu
 6. **Quote policy** — quote only when answering one part of a long message, exactly, 1–200
    characters; never quote a short message. Telegram rejects a reply whose quote is not an exact
    substring, so a wrong quote means the whole answer is never sent.
+7. **Copy block** — anything the person is meant to copy (a message to send, a caption, a bio,
+   an announcement, an email) goes inside a ``` fence, which Telegram draws as a monospace block
+   with a copy action. A draft in "quotation marks" cannot be copied cleanly, so the code
+   enforces it too: `_draft_to_block()` turns a quoted draft into a fence, and `split_text()`
+   closes and re-opens a fence across chunks so a long draft never loses its copy block.
 
 ## Project layout — and why `bot.py` is one file
 
