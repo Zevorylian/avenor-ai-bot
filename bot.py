@@ -11144,13 +11144,13 @@ _BOOT_AT = time.time()
 _LAST_BOOT_ERROR = ""
 
 # A channel name can steer the answer without any extra setup: #research-lab searches,
-# #image-studio draws, everything else just talks.
+# #image-lab draws, everything else just talks.
 DISCORD_CHANNEL_HINTS = {
     "research-lab": "This channel is for live research. Prefer a web lookup and cite the source.",
-    "image-studio": "This channel is for images. If the person describes a picture, say what "
-                    "you would draw and let the Telegram /image command make it.",
+    "image-lab": "This channel is for images. If the person describes a picture, say what "
+                 "you would draw and let the /image command make it.",
     "coding-lab": "This channel is for code. Answer with code and keep the explanation short.",
-    "file-desk": "This channel is for documents. Offer to build a file (PDF, CSV, HTML).",
+    "file-lab": "This channel is for documents. Offer to build a file (PDF, CSV, HTML).",
     "voice-lab": "This channel is for speech. Keep answers short so they read well aloud.",
     "ai-chat": "General AI chat.",
 }
@@ -11187,22 +11187,30 @@ def _names(env_key: str, default: str) -> set:
 #   NEVER    - housekeeping. It does not answer even when mentioned (rules, logs, admin).
 # A channel that is in none of the lists answers freely (so the bot is never mysteriously
 # silent in a new channel) - add it to MENTION if you want it quieter.
+# The live server, as it is laid out today (checked against the channel list, 7 Dec 2026):
+#   START HERE   welcome · rules · announcements · changelog · quickstart · memory-guide
+#   AI LABS      ai-chat · research-lab · image-lab · file-lab · voice-lab · coding-lab
+#   COMMUNITY    general · introductions · showcase · suggestions · bug-reports
+#   VOICE        avenor-live · voice-testing
+#   STAFF        admin-room · bot-logs · mod-log
 DISCORD_AUTO_CHANNELS = _names(
     "DISCORD_AUTO_CHANNELS",
-    "ai-chat,research-lab,image-studio,file-desk,coding-lab,voice-lab,voice-control,"
-    "tile-desk,ask-avenor,bot-testing")
+    "ai-chat,research-lab,image-lab,file-lab,voice-lab,coding-lab")
 DISCORD_MENTION_CHANNELS = _names(
     "DISCORD_MENTION_CHANNELS",
-    "general,suggestions,bug-reports,introductions,showcase,how-to-use-avenor,memory-guide,"
-    "announcements,welcome")
+    "general,introductions,showcase,suggestions,bug-reports,quickstart,memory-guide")
+# Broadcast and staff rooms: a bot answering in #announcements is noise, and #mod-log is not
+# a conversation. These never get an answer, not even to a direct @mention.
 DISCORD_IGNORE_CHANNELS = _names(
     "DISCORD_IGNORE_CHANNELS",
-    "admin,admin-room,mod-log,bot-logs,logs,rules")
+    "welcome,rules,announcements,changelog,admin-room,bot-logs,mod-log")
 # Voice: the bot joins this voice channel by itself when a person enters it, and speaks the
 # answers it gives in the paired text channels. Set DISCORD_VOICE_CHANNEL="" to turn the
 # auto-join off and keep only the /join command.
 DISCORD_VOICE_CHANNEL = os.environ.get("DISCORD_VOICE_CHANNEL", "avenor-live").strip()
-DISCORD_SPEAK_CHANNELS = _names("DISCORD_SPEAK_CHANNELS", "voice-lab,voice-control,avenor-live")
+# Only a TEXT channel can be the source of an answer, so this list holds text channels whose
+# answers are also spoken into the voice channel. voice-lab is the one for that.
+DISCORD_SPEAK_CHANNELS = _names("DISCORD_SPEAK_CHANNELS", "voice-lab")
 DISCORD_COOLDOWN = float(os.environ.get("DISCORD_COOLDOWN", "2") or "2")
 DISCORD_MAX_PER_MIN = int(os.environ.get("DISCORD_MAX_PER_MIN", "12") or "12")
 _DISCORD_LAST: dict = {}       # channel id -> last answer time

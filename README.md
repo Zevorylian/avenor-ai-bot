@@ -202,16 +202,32 @@ plus `/join` and `/speak` when voice is on.
 
 | List | Behaviour | Default channels |
 |---|---|---|
-| `DISCORD_AUTO_CHANNELS` | answers every message — no @mention, no command | ai-chat, research-lab, image-studio, file-desk, coding-lab, voice-lab, voice-control, tile-desk, ask-avenor, bot-testing |
-| `DISCORD_MENTION_CHANNELS` | answers only on @Avenor or `/ask` | general, suggestions, bug-reports, introductions, showcase, how-to-use-avenor, memory-guide, announcements, welcome |
-| `DISCORD_IGNORE_CHANNELS` | never answers, not even when mentioned | admin, admin-room, mod-log, bot-logs, logs, rules |
+| `DISCORD_AUTO_CHANNELS` | answers every message — no @mention, no command | ai-chat, research-lab, image-lab, file-lab, voice-lab, coding-lab |
+| `DISCORD_MENTION_CHANNELS` | answers only on @Avenor or `/ask` | general, introductions, showcase, suggestions, bug-reports, quickstart, memory-guide |
+| `DISCORD_IGNORE_CHANNELS` | never answers, not even when mentioned | welcome, rules, announcements, changelog, admin-room, bot-logs, mod-log |
 
 A channel in none of the lists answers freely, so the bot is never mysteriously silent. An
 explicit `DISCORD_CHANNELS` allowlist still overrides all three.
 
+**The server it is built for** (7 Dec 2026):
+
+| Category | Channels |
+|---|---|
+| START HERE | welcome · rules · announcements · changelog · quickstart · memory-guide |
+| AI LABS | ai-chat · research-lab · image-lab · file-lab · voice-lab · coding-lab |
+| COMMUNITY | general · introductions · showcase · suggestions · bug-reports |
+| VOICE | avenor-live · voice-testing |
+| STAFF | admin-room · bot-logs · mod-log |
+
+The six AI LABS rooms answer every message. Community and guide rooms answer on @Avenor. The
+START HERE broadcast rooms and the STAFF rooms never answer — a bot posting in #announcements or
+#mod-log is noise. Voice-testing is a voice channel, so it is reached through `avenor-live`'s
+voice client, not through the text lists.
+
 **Voice.** With `DISCORD_VC=true`, the bot walks into `avenor-live` (configurable) by itself when
 a person joins — including on startup if someone is already there — speaks the answers it gives in
-the paired text channels (`DISCORD_SPEAK_CHANNELS`), and leaves when the channel empties.
+the paired text channels (`DISCORD_SPEAK_CHANNELS`, default `voice-lab`), and leaves when the
+channel empties.
 
 Four things have to be right, and each fails differently, so `/diag` reports them one by one:
 
