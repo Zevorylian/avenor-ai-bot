@@ -492,6 +492,28 @@ so there are two layers:
   explicit sticker got a cheerful "Hey!" back.
 
 
+## Voice replies: when, and what they say
+
+A voice note is sent **only when the person asks for one** — they sent a voice note, they wrote
+"voice message", or the chat has voice mode on. The model used to emit a `[voice: ...]` tag on
+its own and the bot sent audio nobody asked for (once, right after a text draft); the tag is
+still stripped so it never leaks, but it no longer switches audio on.
+
+What gets spoken is `speakable()`, not the chat text. Spoken aloud, the scaffolding of a written
+answer is noise — "Zaroor, ye raha tumhare dost ke liye birthday invitation ka draft:" is four
+seconds of nothing before the actual message. So:
+
+1. If the reply carries a ``` block, **the block is spoken** — that is the content.
+2. Otherwise sentences that only announce the answer ("ye raha ...", "main bana raha hoon",
+   "copy kar lo") are dropped.
+3. A leading filler word ("Zaroor,", "Bilkul,") is dropped.
+4. `tts_clean()` then removes markdown, bullets, URLs and emoji.
+5. If nothing is left, no voice note is sent at all — a silent note plus "voice note nahi ban
+   paya" was worse than nothing.
+
+This matches what voice-agent guidance says: cut the preamble and start with the answer, and
+never send raw document text to synthesis — normalise and remove non-spoken markup first.
+
 ## The front (persona) and why it is its own file
 
 `front.py` owns everything about *who the bot is*: the capability list, the hard rules, and one

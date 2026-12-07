@@ -1670,6 +1670,55 @@ _EMOJI_RE = re.compile(
     "\u2190-\u21FF\u2300-\u23FF\u2B00-\u2BFF\uFE0F\u200D\u20E3]", re.UNICODE)
 
 
+# ---- what actually gets SPOKEN -------------------------------------------------------------
+# A voice note must say the THING, not announce it. The model's chat habits ("Zaroor, ye raha
+# tumhare dost ke liye birthday invitation ka draft:", "... bana raha hoon") are written text:
+# spoken aloud they are noise, and they were exactly what the owner heard.
+_SPEAK_FILLER_RE = re.compile(
+    r"^\s*(?:zaroor|bilkul|sure|certainly|of\s+course|okay|ok|theek\s+hai|thik\s+hai|"
+    r"haan|ji)\s*[,!.\-\u2013\u2014:]\s*", re.I)
+_SPEAK_META_RE = re.compile(
+    r"\b(?:ye\s+raha|ye\s+rahi|ye\s+hai|ye\s+tumhara|ye\s+aapka|ye\s+mera|here\s+is|"
+    r"here'?s|draft|template|copy\s+(?:block|kar)|neeche\s+hai|upar\s+hai|"
+    r"bana\s+raha\s+hoon|bana\s+diya|ban\s+gaya|ban\s+gayi|taiyar\s+hai|ready\s+hai|"
+    r"likh\s+raha\s+hoon|likh\s+diya|de\s+raha\s+hoon)\b", re.I)
+_SPEAK_ENUM_RE = re.compile(r"^\s*(?:\d+[.)]|[-\u2022*])\s+")
+
+
+def speakable(text: str) -> str:
+    """The words to SPEAK, with the chat scaffolding removed. Pure.
+
+    Rules, in order:
+      1. If the reply carries a ``` block (a draft), speak the block - that IS the content.
+         Everything around it is an announcement of the content.
+      2. Otherwise drop sentences that only announce the answer ("ye raha ... draft:",
+         "main bana raha hoon", "copy kar lo").
+      3. Drop a leading filler word ("Zaroor,", "Bilkul,").
+    tts_clean() then removes markdown, bullets, URLs and emoji.
+    """
+    t = (text or "").strip()
+    if not t:
+        return ""
+    blocks = re.findall(r"```[a-zA-Z0-9_+\-]*\n?(.*?)```", t, re.S)
+    if blocks:
+        parts = [" ".join(b.split()) for b in blocks if b.strip()]
+        return tts_clean(" ... ".join(parts))
+    kept = []
+    for sent in re.split(r"(?<=[.!?\u0964\u0965])\s+|\n+", t):
+        s_ = (sent or "").strip()
+        if not s_:
+            continue
+        # a short sentence that only points at the answer is scaffolding
+        if _SPEAK_META_RE.search(s_) and len(s_) <= 140:
+            continue
+        kept.append(_SPEAK_ENUM_RE.sub("", s_))
+    out = " ".join(kept).strip()
+    if not out:
+        return ""        # the whole reply was scaffolding - there is nothing to say out loud
+    out = _SPEAK_FILLER_RE.sub("", out).strip()
+    return tts_clean(out)
+
+
 def tts_clean(text: str) -> str:
     """Make text sound good when spoken: no tags, markdown, bullets, separators or emoji."""
     t = _ANY_TAG_RE.sub("", text or "")                      # drop any [react:..] tag
@@ -1776,7 +1825,7 @@ async def send_voice_full(bot, chat_id: int, text: str, lang: str) -> int:
     single voice note - several separate notes with slightly different delivery was exactly
     what the user complained about.
     """
-    spoken = tts_clean(text)
+    spoken = tts_clean(speakable(text))
     if not spoken:
         return 0
     spoken = await transliterate_for_tts(spoken, lang)
@@ -7560,8 +7609,16 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
                 if file_note:
                     ans = (ans + "\n\n" + file_note).strip()
             if _VOICE_TAG_RE.search(ans or ""):
+                # The tag is always stripped so it never leaks, but it no longer SWITCHES ON a
+                # voice note. The model added [voice: ...] on its own and the bot sent an audio
+                # file nobody asked for, right after a text draft. Only the person decides:
+                # voice input, an explicit ask, or a chat-level voice mode.
                 ans = _VOICE_TAG_RE.sub("", ans or "").strip()
-                want_voice = True
+                if was_audio or force_voice or (chat_id in VOICE_CHATS):
+                    want_voice = True
+                else:
+                    log.info("voice tag ignored in chat %s - the person did not ask for audio",
+                             chat_id)
             am = _AUTO_IMAGE_RE.search(ans or "")
             if am:
                 ans = _AUTO_IMAGE_RE.sub("", ans or "").strip()
@@ -7751,6 +7808,15 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
             if auto_image:
                 await send_generated_image(c.bot, chat_id, auto_image)
 
+            if client is not None and want_voice and not speakable(clean):
+                # The reply was pure scaffolding ("ye raha ... draft") with nothing in it.
+                # Sending a silent or empty note and then "voice note nahi ban paya" was
+                # worse than not sending one at all.
+                log.info("no speakable content in chat %s - skipping the voice note", chat_id)
+                if _voice_only:
+                    for chunk in split_text(clean):
+                        await _safe_send(u, c, md_to_html(chunk), chunk)
+                want_voice = False
             if client is not None and want_voice:
                 try:
                     await c.bot.send_chat_action(chat_id=chat_id,
@@ -11707,7 +11773,10 @@ async def _discord_speak(guild, text: str) -> bool:
     if vc is None or not getattr(vc, "is_connected", lambda: False)():
         return False
     try:
-        wav, _model = await tts_wav((text or "")[:TTS_MAX_CHARS], "english")
+        _line = tts_clean(speakable(text))[:TTS_MAX_CHARS]
+        if not _line:
+            return False
+        wav, _model = await tts_wav(_line, "english")
         if not wav:
             return False
         ogg = await wav_to_ogg_opus(wav)
