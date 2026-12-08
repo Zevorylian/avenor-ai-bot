@@ -171,5 +171,106 @@ class RefundActionCoversTheChargedKey(unittest.TestCase):
         self.assertIn("'search'", src)      # and handles the search case
 
 
+class WatermarkFallbackInkReadsOnTheArtwork(unittest.TestCase):
+    """AVB-WM-FALLBACK-INK: the wordmark fallback drew invisible text.
+
+    dfbfc53 picked the ink with `not light_bg`, so a light corner got white text and a dark
+    corner got near-black text. It only shows when assets/avenor_mark.png is missing or
+    unreadable - the deployment where nobody is looking at the corner closely - so the
+    polarity is asserted directly on the pure helper.
+    """
+
+    @staticmethod
+    def _mean(rgb):
+        return sum(rgb) / 3.0
+
+    def test_ink_contrasts_with_the_background(self):
+        import watermark
+
+        light_ink, _light_shadow = watermark._stamp_colours(True)
+        dark_ink, _dark_shadow = watermark._stamp_colours(False)
+        self.assertLess(self._mean(light_ink), 96.0,
+                        "on a LIGHT corner the ink must be dark, not white")
+        self.assertGreater(self._mean(dark_ink), 160.0,
+                           "on a DARK corner the ink must be light, not near-black")
+
+    def test_every_colour_is_an_rgb_triple(self):
+        import watermark
+
+        for light in (True, False):
+            ink, shadow = watermark._stamp_colours(light)
+            for colour in (ink, shadow):
+                self.assertEqual(len(colour), 3)
+                self.assertTrue(all(isinstance(c, int) and 0 <= c <= 255
+                                    for c in colour), colour)
+
+    def test_the_removed_reink_helper_is_gone(self):
+        """AVB-WM-DEAD-CODE: re-inking was dropped in 6ec338c; the helper outlived it."""
+        import watermark
+
+        self.assertFalse(hasattr(watermark, "_is_monochrome"),
+                         "_is_monochrome is unreferenced since re-inking was removed")
+
+
+class StampUsesTheColourHelper(unittest.TestCase):
+    """AVB-WM-FALLBACK-INK: _stamp must not go back to picking the ink itself."""
+
+    def test_stamp_calls_stamp_colours(self):
+        import ast as _ast
+
+        with open(os.path.join(ROOT, "watermark.py"), encoding="utf-8") as f:
+            tree = _ast.parse(f.read())
+        fn = next(n for n in _ast.walk(tree)
+                  if isinstance(n, _ast.FunctionDef) and n.name == "_stamp")
+        called = {getattr(n.func, "id", None) or getattr(n.func, "attr", None)
+                  for n in _ast.walk(fn) if isinstance(n, _ast.Call)}
+        self.assertIn("_stamp_colours", called)
+
+
+class EnvExampleMatchesTheCodeDefaults(unittest.TestCase):
+    """AVB-CFG-IMAGE-DEFAULTS: .env.example described values the code does not use.
+
+    A reader who trusted it set IMAGE_COOLDOWN=45 and IMAGE_GEN_TIMEOUT=100 against code
+    defaults of 15 and 120, and was told 768 was the keyless ceiling when the code ships
+    with no clamp at all (IMAGE_FREE_MAX_SIDE=0).
+    """
+
+    def _env(self):
+        with open(os.path.join(ROOT, ".env.example"), encoding="utf-8") as f:
+            return f.read()
+
+    def _documented(self, name):
+        import re
+
+        m = re.search(r"^\s*#\s*" + name + r"=(\S*)", self._env(), re.M)
+        return m.group(1) if m else None
+
+    def _code_default(self, name):
+        import re
+
+        with open(os.path.join(ROOT, "bot.py"), encoding="utf-8") as f:
+            body = f.read()
+        m = re.search(r'"' + name + r'"\s*,\s*"([^"]*)"', body)
+        return m.group(1) if m else None
+
+    def test_image_tunables_match(self):
+        for name in ("IMAGE_COOLDOWN", "IMAGE_GEN_TIMEOUT", "IMAGE_FREE_MAX_SIDE"):
+            documented, default = self._documented(name), self._code_default(name)
+            self.assertIsNotNone(documented, "%s is not documented in .env.example" % name)
+            self.assertIsNotNone(default, "%s has no literal default in bot.py" % name)
+            self.assertEqual(documented, default,
+                             "%s: .env.example says %r, the code uses %r"
+                             % (name, documented, default))
+
+    def test_watermark_section_does_not_promise_reinking(self):
+        # 6ec338c removed re-inking; the doc kept promising it. Check the promise, not the
+        # word: the corrected line says the logo is "never re-inked", which is accurate.
+        env = self._env()
+        self.assertFalse("single-colour one is re-inked" in env,
+                         ".env.example still promises re-inking that watermark.py dropped")
+        self.assertFalse("single-colour logo is re-inked" in env,
+                         ".env.example still promises re-inking that watermark.py dropped")
+
+
 if __name__ == "__main__":
     unittest.main()
