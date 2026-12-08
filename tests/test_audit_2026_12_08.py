@@ -272,5 +272,100 @@ class EnvExampleMatchesTheCodeDefaults(unittest.TestCase):
                          ".env.example still promises re-inking that watermark.py dropped")
 
 
+class ReadmeMatchesTheCode(unittest.TestCase):
+    """AVB-DOC-README-DRIFT: README.md described a bot that no longer exists.
+
+    Four claims were independently false, and each one is the kind a reader acts on: the
+    Quick start clone URL pointed at the OLD repository name (a copy-paste 404), the Stack
+    table said `discord.py 2.4` when requirements.txt pins `>=2.7.1` because voice fails
+    SILENTLY below it, `assets/` was described as a bundled Devanagari font when the only
+    file in it is the image badge, and the self-improvement allowlist listed 4 of the 6
+    files a proposal may edit. These tests read both sides and compare them.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as f:
+            cls.readme = f.read()
+
+    def test_quickstart_does_not_use_the_old_repository_name(self):
+        self.assertFalse("avenor-ai-telegram-bot" in self.readme,
+                         "README still names the pre-rename repository")
+
+    def test_quickstart_clone_matches_the_cd(self):
+        import re
+
+        m = re.search(r"git clone https://github\.com/[^/]+/([\w.-]+)\.git\ncd ([\w.-]+)",
+                      self.readme)
+        self.assertIsNotNone(m, "Quick start no longer has a clone-then-cd pair")
+        self.assertEqual(m.group(1), m.group(2),
+                         "the clone URL and the cd directory disagree: %r vs %r"
+                         % (m.group(1), m.group(2)))
+
+    def test_discord_version_is_not_below_the_requirements_floor(self):
+        import re
+
+        with open(os.path.join(ROOT, "requirements.txt"), encoding="utf-8") as f:
+            reqs = f.read()
+        floor = re.search(r"discord\.py\[voice\]>=\s*(\d+)\.(\d+)", reqs)
+        self.assertIsNotNone(floor, "requirements.txt no longer declares a discord.py floor")
+        floor_t = (int(floor.group(1)), int(floor.group(2)))
+        said = re.search(r"\|\s*Discord\s*\|\s*discord\.py\s*(\d+)\.(\d+)", self.readme)
+        self.assertIsNotNone(said, "the Stack table no longer states a discord.py version")
+        said_t = (int(said.group(1)), int(said.group(2)))
+        self.assertGreaterEqual(said_t, floor_t,
+                                "README says discord.py %d.%d but the floor is %d.%d - voice "
+                                "fails silently below it" % (said_t + floor_t))
+
+    def test_every_bundled_asset_is_named(self):
+        asset_dir = os.path.join(ROOT, "assets")
+        if not os.path.isdir(asset_dir):
+            self.skipTest("no assets/ directory in this checkout")
+        for name in os.listdir(asset_dir):
+            if name.startswith("."):
+                continue
+            self.assertIn(name, self.readme,
+                          "assets/%s ships but README never mentions it" % name)
+
+    def test_readme_does_not_promise_a_bundled_font(self):
+        # The only file in assets/ is the badge; _devanagari_font() looks for a system font.
+        self.assertFalse("bundled Noto Devanagari font" in self.readme,
+                         "README claims a font is bundled; assets/ holds only the badge")
+
+    def test_self_improvement_allowlist_lists_every_editable_file(self):
+        import ast as _ast
+
+        with open(os.path.join(ROOT, "bot.py"), encoding="utf-8") as f:
+            tree = _ast.parse(f.read())
+        allowed = None
+        for node in tree.body:
+            if not isinstance(node, _ast.Assign):
+                continue
+            if any(getattr(t, "id", None) == "IMPROVE_FILES" for t in node.targets):
+                allowed = [e.value for e in node.value.elts]
+                break
+        self.assertIsNotNone(allowed, "IMPROVE_FILES is no longer a module-level tuple")
+        section = self.readme.split("## Self-improvement", 1)
+        self.assertEqual(len(section), 2, "the Self-improvement section is gone")
+        body = section[1].split("\n## ", 1)[0]
+        for name in allowed:
+            self.assertIn(name, body,
+                          "README's self-improvement allowlist omits %r, which a proposal "
+                          "may edit" % name)
+
+    def test_stated_bot_py_size_is_close_to_the_real_one(self):
+        import re
+
+        with open(os.path.join(ROOT, "bot.py"), encoding="utf-8") as f:
+            real_lines = sum(1 for _ in f)
+        m = re.search(r"\|\s*`bot\.py`\s*\|\s*([\d,]+) lines", self.readme)
+        self.assertIsNotNone(m, "the Project layout table no longer states a line count")
+        stated = int(m.group(1).replace(",", ""))
+        drift = abs(stated - real_lines) / float(real_lines)
+        self.assertLess(drift, 0.02,
+                        "README says %d lines, bot.py is %d (%.1f%% off) - the layout table "
+                        "has gone stale again" % (stated, real_lines, drift * 100))
+
+
 if __name__ == "__main__":
     unittest.main()
