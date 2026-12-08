@@ -826,7 +826,7 @@ IMAGE_TURN_BUDGET = float(os.environ.get("IMAGE_TURN_BUDGET", "240") or "240")
 # Bumped with every change to the image pipeline. /imagetest and the owner-visible failure
 # line print it, so "is my fix actually deployed?" is answered by the bot itself instead of
 # by guessing from a chat screenshot.
-IMAGE_PIPELINE_VERSION = "2026-12-08o"
+IMAGE_PIPELINE_VERSION = "2026-12-08p"
 IMAGE_API_LEGACY = "https://image.pollinations.ai"
 IMAGE_API_GEN = (os.environ.get("POLLINATIONS_IMAGE_BASE", "")
                  .strip().rstrip("/") or "https://gen.pollinations.ai")
@@ -13316,10 +13316,10 @@ async def _setup_commands(app) -> None:
 
     # The owner's own chat gets the admin commands on top of the public list. Everyone else
     # sees only PUBLIC_COMMANDS - /owner is never published to them.
-    # The owner sees EVERY command in their own menu - public ones first, then the admin
-    # set - because typing is faster than opening a panel. A normal user's menu is the
-    # public list only; /owner and the admin commands are never published to them.
-    _extra = {c for c, _ in OWNER_COMMANDS}
+    # ONLY /owner is added for the owner. The owner asked for the admin commands to live
+    # inside the panel and NOT in the command menu - their own included - so the menu stays
+    # the same 13 entries for everyone and /owner is the single door to the rest.
+    _extra = {"owner"}
     owner_list = public + [BotCommand(c, d) for c, d in OWNER_COMMANDS if c in _extra]
     for oid in OWNER_IDS:
         try:
