@@ -976,7 +976,10 @@ def _maybe_compact_memory(uid) -> None:
     except Exception:  # noqa: BLE001
         return
     _COMPACTING[uid] = True
-    asyncio.create_task(_compact_memory(uid))
+    # _spawn(), not create_task(): asyncio keeps only a WEAK reference to a task, so a
+    # bare create_task() here could be collected mid-flight and the profile would silently
+    # never be written (the same defect _spawn() was added for).
+    _spawn(_compact_memory(uid))
 
 
 async def _compact_memory(uid) -> None:
@@ -995,7 +998,11 @@ async def _compact_memory(uid) -> None:
             "contradicts a newer one, keep the newer. Output ONLY the profile text.\n\n"
             + (f"Existing profile:\n{cur}\n\n" if cur else "")
             + "Notes:\n" + "\n".join(f"- {n}" for n in snapshot))
-        resp = await ask_gemini(uid, "Tidy the memory profile.", prompt)
+        # persona=False: this is an internal job, not a conversation. The chat persona,
+        # the packs and the leak canary are ~4.5k tokens of noise for "merge these notes",
+        # and a persona-voiced answer stored as the user's profile is worse than none
+        # (_channels_ai skips the persona for exactly the same reason).
+        resp = await ask_gemini(uid, "Tidy the memory profile.", prompt, persona=False)
         if resp and resp != BUSY_MSG and _CANARY not in resp:
             if MEM.set_profile(uid, resp):
                 # Drop ONLY the notes we compacted. clear_notes() would also delete facts
@@ -4033,15 +4040,22 @@ def action_allowed(chat_id: int, kind: str, query: str = "") -> bool:
     return True
 
 
-def refund_action(chat_id: int, kind: str) -> None:
+def refund_action(chat_id: int, kind: str, query: str = "") -> None:
     """Give back a budget slot when the action then FAILED.
 
     action_allowed() charges on grant, before anything has happened. A generation that
     fails therefore used to block every retry for the cooldown - with a message and NO
     call at all, which reads exactly like "the bot is ignoring me".
+
+    `query` matters for kind="search", exactly as it does in action_allowed(): a search is
+    paced on (chat, kind, query), so refunding only (chat, kind) left the query's own
+    cooldown in place and the retry after a failed lookup was still refused.
     """
     key = (chat_id, kind)
     _ACTION_LAST.pop(key, None)
+    q = (query or "").strip().lower()[:120]
+    if kind == "search" and q:
+        _ACTION_LAST.pop((chat_id, kind, q), None)
     _ACTION_TURN.pop(key, None)
     day = now_local().strftime("%Y-%m-%d")
     d, n = _ACTION_DAY.get(key, (day, 0))
@@ -5898,14 +5912,17 @@ async def _gemini_pass(contents, sys_instr, budget: float = 0.0, effort: str = "
 
 
 async def ask_gemini(chat_id, prompt_text: str, context: str,
-                     image=None, audio=None, doc=None, effort: str = "") -> str:
+                     image=None, audio=None, doc=None, effort: str = "",
+                     persona: bool = True) -> str:
     effort = effort or _EFFORT_BY_CHAT.get(chat_id, "")
     if not _turn_allows(chat_id):
         log.info("turn budget used up for chat %s - answering without another model call", chat_id)
         return BUSY_MSG
     _turn_spend(chat_id)
     contents = [types.Content(role="user", parts=_user_parts(prompt_text, image, audio, doc))]
-    sys_instr = sys_prompt_for(prompt_text) + "\n\n" + context
+    # persona=False is for INTERNAL jobs (memory compaction): no persona, no packs, no
+    # canary - just the instruction the caller wrote.
+    sys_instr = (sys_prompt_for(prompt_text) if persona else "") + "\n\n" + context
 
     ans, last_err, gem_err = None, "NOKEY", ""
     _t0 = time.monotonic()
@@ -12684,7 +12701,7 @@ async def _start_listening(vc, guild, text_channel):  # noqa: ANN001, ANN202
                     except Exception as e:  # noqa: BLE001
                         log.debug("discord vc utterance failed: %s", str(e)[:90])
 
-        asyncio.create_task(_pump())
+        _spawn(_pump())
         log.info("discord: listening in '%s'", getattr(vc.channel, "name", "?"))
         return True
     except Exception as e:  # noqa: BLE001
@@ -12797,7 +12814,7 @@ async def _discord_runner() -> None:
                       "&scope=bot%%20applications.commands")
         if not _DISCORD_REMINDERS_STARTED:
             _DISCORD_REMINDERS_STARTED = True
-            asyncio.create_task(_discord_reminder_loop(client))
+            _spawn(_discord_reminder_loop(client))
         # Walk into voice on ready: home room, even when it is empty (DISCORD_VOICE_ALWAYS).
         # The decision lives in _join_voice_on_start so it can be tested with fakes.
         if DISCORD_VC and DISCORD_VOICE_CHANNELS:
@@ -13209,8 +13226,10 @@ async def _start_discord_if_configured() -> None:
     if not DISCORD_ENABLED:
         return
     try:
-        task = asyncio.create_task(_discord_runner())
-        asyncio.create_task(_discord_watchdog(task))
+        # _spawn() on BOTH: the watchdog holds `task` for 60 s and then returns, so after
+        # that nothing referenced the Discord runner at all and it was collectable.
+        task = _spawn(_discord_runner())
+        _spawn(_discord_watchdog(task))
     except Exception as e:  # noqa: BLE001
         log.warning("discord: could not start (%s)", str(e)[:120])
 
