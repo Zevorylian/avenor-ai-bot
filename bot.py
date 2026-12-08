@@ -826,7 +826,7 @@ IMAGE_TURN_BUDGET = float(os.environ.get("IMAGE_TURN_BUDGET", "240") or "240")
 # Bumped with every change to the image pipeline. /imagetest and the owner-visible failure
 # line print it, so "is my fix actually deployed?" is answered by the bot itself instead of
 # by guessing from a chat screenshot.
-IMAGE_PIPELINE_VERSION = "2026-12-08j"
+IMAGE_PIPELINE_VERSION = "2026-12-08l"
 IMAGE_API_LEGACY = "https://image.pollinations.ai"
 IMAGE_API_GEN = (os.environ.get("POLLINATIONS_IMAGE_BASE", "")
                  .strip().rstrip("/") or "https://gen.pollinations.ai")
@@ -5657,21 +5657,26 @@ async def send_generated_image(bot, chat_id: int, prompt: str,
                                style: str = "", ratio=None, lang: str = "") -> bool:
     """Make the picture and send it, retrying until it works.
 
-    It used to try once and let the caller apologise. A free-tier slot, a transient 5xx or
-    a slow upload is not a reason to tell the person "couldn't create that image" - the next
-    attempt four seconds later almost always lands. So: one visible "creating" line, then
-    attempts every IMAGE_RETRY_GAP seconds until the turn budget runs out. No failure
-    message is sent; the outcome is in the log.
+    The loop is split on purpose: a generated image that fails to UPLOAD is retried as an
+    upload, not by throwing the picture away and spending another 45-second provider slot.
+    Generation is only repeated when generation itself failed.
     """
     if not IMAGE_ENABLED or not prompt:
         log.info("image not attempted for chat %s (enabled=%s, prompt=%r)",
                  chat_id, IMAGE_ENABLED, (prompt or "")[:40])
         return False
     now = time.time()
-    if now - _LAST_IMAGE.get(chat_id, 0) < IMAGE_COOLDOWN:
-        log.info("image skipped for chat %s - cooldown (%ds left)",
-                 chat_id, int(IMAGE_COOLDOWN - (now - _LAST_IMAGE.get(chat_id, 0))))
-        return False
+    _left = IMAGE_COOLDOWN - (now - _LAST_IMAGE.get(chat_id, 0))
+    if _left > 0:
+        # Returning False here is how a second request in the same minute disappeared
+        # silently: the first image worked, the next one produced nothing at all. Wait the
+        # cooldown out instead - the turn budget already bounds it.
+        if _left > IMAGE_TURN_BUDGET:
+            log.info("image skipped for chat %s - cooldown %ds is longer than the budget",
+                     chat_id, int(_left))
+            return False
+        log.info("image waiting %.0fs for the cooldown in chat %s", _left, chat_id)
+        await asyncio.sleep(_left)
     try:
         await bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_PHOTO)
     except Exception:  # noqa: BLE001
@@ -5687,19 +5692,56 @@ async def send_generated_image(bot, chat_id: int, prompt: str,
     except Exception as e:  # noqa: BLE001
         log.debug("image status line failed: %s", e)
 
+    caption = f"🎨 {prompt.strip()[:900]}"
     deadline = time.monotonic() + IMAGE_TURN_BUDGET
     attempt = 0
     try:
         while True:
             attempt += 1
-            if await _finish_generated_image(bot, chat_id, prompt, style, ratio, lang,
-                                             time.time()):
-                if attempt > 1:
-                    log.info("image arrived on attempt %d for chat %s", attempt, chat_id)
-                return True
+            data = await generate_image(prompt, style, ratio)
+            if data:
+                verdict = await _screen_generated_image(data)
+                if verdict in ("explicit", "violence"):
+                    log.warning("image rejected for chat %s (%s)", chat_id, verdict)
+                    _LAST_IMAGE[chat_id] = time.time()
+                    await _send_plain(bot, chat_id, _msg(
+                        lang or "hinglish",
+                        en="I can't send that image - it came out as sexual or violent "
+                           "content. Try describing something else.",
+                        hi="वह image भेज नहीं सकता - उसमें sexual या violent content आया है. "
+                           "कुछ और बनवाइए.",
+                        hinglish="Wo image bhej nahi sakta - usme sexual ya violent content "
+                                 "aaya hai. Kuch aur banao."))
+                    return True
+                # Delivery gets its own short retries - the picture already exists.
+                for send_try in range(3):
+                    if await _deliver_image(bot, chat_id, data, caption):
+                        _LAST_IMAGE[chat_id] = time.time()
+                        if attempt > 1 or send_try:
+                            log.info("image delivered for chat %s (attempt %d, send %d)",
+                                     chat_id, attempt, send_try + 1)
+                        return True
+                    await asyncio.sleep(2)
+                log.warning("image for chat %s could not be uploaded after 3 tries",
+                            chat_id)
+            else:
+                refund_action(chat_id, "image")   # a failure must not block the next try
             if time.monotonic() + IMAGE_RETRY_GAP >= deadline:
-                log.warning("image: %d attempts failed for chat %s - giving up after %.0fs",
-                            attempt, chat_id, IMAGE_TURN_BUDGET)
+                log.warning("image: %d attempts failed for chat %s - giving up after "
+                            "%.0fs | %s", attempt, chat_id, IMAGE_TURN_BUDGET,
+                            _image_route_line())
+                # Silence after four minutes of retrying is worse than one line: the person
+                # is left staring at a deleted "creating" bubble. One short sentence, and
+                # the technical reason only when this IS the owner's own chat.
+                _tail = f"\n{_image_route_line()}" if chat_id in OWNER_IDS else ""
+                await _send_plain(bot, chat_id, _msg(
+                    lang or "hinglish",
+                    en="The image service did not answer after several tries. "
+                       "Send it again in a minute.",
+                    hi="Image service ने कई कोशिशों के बाद भी जवाब नहीं दिया. "
+                       "एक मिनट बाद दोबारा भेजिए.",
+                    hinglish="Image service ne kai koshishon ke baad bhi jawab nahi diya. "
+                             "Ek minute baad dobara bhejo.") + _tail)
                 return False
             log.info("image attempt %d failed for chat %s - retrying in %.0fs", attempt,
                      chat_id, IMAGE_RETRY_GAP)
@@ -5716,71 +5758,35 @@ async def send_generated_image(bot, chat_id: int, prompt: str,
                 pass
 
 
-async def _finish_generated_image(bot, chat_id: int, prompt: str, style, ratio, lang,
-                                  now) -> bool:
-    data = await generate_image(prompt, style, ratio)
-    if not data:
-        log.warning("image generation produced nothing for chat %s (prompt=%r)",
-                    chat_id, prompt[:80])
-        refund_action(chat_id, "image")     # a failure must not block the next try
-        return False
-    verdict = await _screen_generated_image(data)
-    if verdict in ("explicit", "violence"):
-        # Never send it. The person gets one honest line instead, and the cooldown is
-        # stamped so a rejected prompt cannot be hammered in a loop.
-        log.warning("image rejected for chat %s (%s)", chat_id, verdict)
-        _LAST_IMAGE[chat_id] = now
-        await _send_plain(bot, chat_id, _msg(
-            lang or "hinglish",
-            en="I can't send that image - it came out as sexual or violent content. "
-               "Try describing something else.",
-            hi="वह image भेज नहीं सकता - उसमें sexual या violent content आया है. "
-               "कुछ और बनवाइए.",
-            hinglish="Wo image bhej nahi sakta - usme sexual ya violent content aaya hai. "
-                     "Kuch aur banao."))
-        return True
-    await rate_gate(chat_id)
-    caption = f"🎨 {prompt.strip()[:900]}"
-    # Upload timeouts. PTB's defaults are 5s read / 20s write, which a 1-2 MB photo over a
-    # slow link blows through - and a client-side timeout AFTER Telegram accepted the file
-    # is how a delivered image came back as "Couldn't make that image" plus a duplicate.
+async def _deliver_image(bot, chat_id: int, data: bytes, caption: str) -> bool:
+    """Send the picture: photo first, one patient retry on timeout, then a document."""
     _up = {"read_timeout": 60, "write_timeout": 180, "connect_timeout": 20}
     try:
         await bot.send_photo(chat_id=chat_id, photo=io.BytesIO(data), caption=caption,
                              **_up)
-        _LAST_IMAGE[chat_id] = now
         log.info("image sent to chat %s (%d bytes)", chat_id, len(data))
         return True
     except TimedOut as e:
-        # The upload was slow, not rejected. One patient retry, no document fallback -
-        # that would post the same picture twice.
         log.warning("send_photo timed out for chat %s (%s) - one retry", chat_id,
                     str(e)[:120])
         try:
             await bot.send_photo(chat_id=chat_id, photo=io.BytesIO(data), caption=caption,
                                  read_timeout=120, write_timeout=300, connect_timeout=30)
-            _LAST_IMAGE[chat_id] = now
             log.info("image sent on retry to chat %s (%d bytes)", chat_id, len(data))
             return True
         except Exception as e2:  # noqa: BLE001
             log.warning("send_photo retry failed for chat %s: %s", chat_id, str(e2)[:140])
-            refund_action(chat_id, "image")
             return False
     except Exception as e:  # noqa: BLE001
-        # Telegram's photo path rejects some files (dimensions, decode, a group that only
-        # allows documents). Falling back to a document still delivers the picture instead
-        # of turning a working image into a silent failure.
-        log.warning("send_photo failed for chat %s (%s) - retrying as a document",
+        log.warning("send_photo failed for chat %s (%s) - trying as a document",
                     chat_id, str(e)[:140])
     try:
         await bot.send_document(chat_id=chat_id, document=io.BytesIO(data),
                                 filename="avenor.jpg", caption=caption, **_up)
-        _LAST_IMAGE[chat_id] = now
         log.info("image sent as a document to chat %s (%d bytes)", chat_id, len(data))
         return True
     except Exception as e:  # noqa: BLE001
         log.warning("send_document failed for chat %s: %s", chat_id, str(e)[:140])
-        refund_action(chat_id, "image")
         return False
 
 
