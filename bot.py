@@ -811,7 +811,7 @@ IMAGE_STYLE = os.environ.get("IMAGE_STYLE", "false").strip().lower() in ("1", "t
 # nahi ban payi" for a limit it could have simply waited out.
 IMAGE_COOLDOWN = int(os.environ.get("IMAGE_COOLDOWN", "15") or "15")
 # Hard ceiling for one generation attempt across all models, so a turn can never hang.
-IMAGE_GEN_TIMEOUT = int(os.environ.get("IMAGE_GEN_TIMEOUT", "100") or "100")
+IMAGE_GEN_TIMEOUT = int(os.environ.get("IMAGE_GEN_TIMEOUT", "120") or "120")
 # Two hosts, two different products (pollinations/pollinations#11603, maintainer answer):
 #   * image.pollinations.ai - keyless, but throttled PER IP (1 image / 45s) and it does NOT
 #     read an Authorization header at all. On a cloud host the egress IP is shared, so the
@@ -822,7 +822,7 @@ IMAGE_GEN_TIMEOUT = int(os.environ.get("IMAGE_GEN_TIMEOUT", "100") or "100")
 # Bumped with every change to the image pipeline. /imagetest and the owner-visible failure
 # line print it, so "is my fix actually deployed?" is answered by the bot itself instead of
 # by guessing from a chat screenshot.
-IMAGE_PIPELINE_VERSION = "2026-12-08f"
+IMAGE_PIPELINE_VERSION = "2026-12-08g"
 IMAGE_API_LEGACY = "https://image.pollinations.ai"
 IMAGE_API_GEN = (os.environ.get("POLLINATIONS_IMAGE_BASE", "")
                  .strip().rstrip("/") or "https://gen.pollinations.ai")
@@ -5557,11 +5557,20 @@ async def generate_image(prompt: str, style: str = "", ratio=None):
                             wait = 0.0
                         wait = max(0.0, wait or 5.0 * (2 ** attempt))
                         room = max(0.0, deadline - time.monotonic())
-                        if wait > min(30.0, room * 0.6):
+                        # The provider TELLS us when the slot opens ("retry-after: 37").
+                        # Refusing that because it exceeded an arbitrary 30s cap is how a
+                        # perfectly good image was thrown away with 84s of budget left.
+                        if not _can_wait(wait, room):
                             log.warning("image gen %s %s -> HTTP %s, retry-after %.0fs is "
                                         "longer than this turn can wait", route_name,
                                         model, r.status_code, wait)
                             _err = f"HTTP {r.status_code}, retry-after {wait:.0f}s"
+                            _skip_route = True
+                            break
+                        if attempt > 0:
+                            # Already waited once for this route and it is still gated -
+                            # walking the other model names would just burn the budget.
+                            _err = f"HTTP {r.status_code} again after waiting {wait:.0f}s"
                             _skip_route = True
                             break
                         log.info("image gen %s %s -> HTTP %s, waiting %.0fs", route_name,
@@ -5595,6 +5604,11 @@ async def generate_image(prompt: str, style: str = "", ratio=None):
     _note_image_error(_err or "no image after every model and route",
                       ",".join(r[0] for r in routes))
     return None
+
+
+def _can_wait(wait: float, room: float, reserve: float = 8.0) -> bool:
+    """Is there enough budget left to honour a Retry-After and still make the request."""
+    return wait <= max(0.0, room - reserve)
 
 
 def _looks_like_image(data: bytes) -> bool:
