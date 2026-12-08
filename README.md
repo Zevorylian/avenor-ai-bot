@@ -1,4 +1,4 @@
-![Avenor AI — self-hosted Telegram AI assistant](assets/avenor-hero.png)
+![Avenor AI — self-hosted Telegram AI assistant](assets/avenor-hero.png?v=3)
 
 <p align="center">
   <b>Self-hosted Telegram AI assistant.</b> It answers in Hindi, Hinglish or English, reads the live web,
@@ -65,7 +65,7 @@ deployable `bot.py`.
 
 ## Demo
 
-![Quick start in a terminal: clone, install, run](assets/avenor-demo.gif)
+![Quick start in a terminal: clone, install, run](assets/avenor-demo.gif?v=3)
 
 *From an empty machine to a running bot. The `INFO` lines are abbreviated from the bot's own boot log
 lines in `bot.py`.*
@@ -154,7 +154,7 @@ scan, and an SSRF guard on every outbound fetch.
 
 ## Architecture
 
-![Request lifecycle: inbound, classify, compose the prompt, answer with tools, persist, deliver — plus the owner-approved self-improvement loop](assets/avenor-lifecycle.png)
+![Request lifecycle: inbound, classify, compose the prompt, answer with tools, persist, deliver — plus the owner-approved self-improvement loop](assets/avenor-lifecycle.png?v=3)
 
 Every step in that picture maps to a real file or a real code path in this repository:
 
@@ -673,19 +673,38 @@ kept the bot out of a voice channel for three deploys.
 
 ### Brand assets
 
-The README images are rendered, not hand-drawn, and the palette is a decision rather than a
-default. Violet belongs to the **mark only** — it is never used as a UI accent, because
-violet-on-near-black is the standard AI-product look and says nothing about this project.
-The single accent is a warm marigold, the complement of the mark, used only where something
-is live or needs attention.
+The README images are rendered, not hand-drawn, and the colours are a system with jobs
+rather than one accent sprinkled everywhere. Two rules decide every value below:
 
-| Role | Value | Where |
+1. **Violet belongs to the mark.** Violet-on-near-black is the standard AI-product look, so it
+   appears in the logo and nowhere else.
+2. **Colour is never the only cue.** Every coloured mark sits next to the file name it stands
+   for, so the diagrams still read with colour stripped out.
+
+**Surfaces and ink** (neutral ramp, no hue):
+
+| Token | Value | Used for |
 |---|---|---|
-| Ground | `#0C0D0F` | every image |
-| Surface | `#111214` | cards, the mark's tile |
-| Text | `#F2F3F5` · `#B6BAC1` · `#7C828C` | headings · body · labels |
-| Accent | `#E9A23B` | eyebrow, step numbers, the `$` prompt, the ready line |
-| Mark | violet gradient | the logo tile, and nowhere else |
+| ground | `#0C0D0F` | the page of every image |
+| layer-1 | `#111214` | cards, the mark's tile |
+| layer-2 | `#17181B` | the terminal title bar |
+| line | `#FFFFFF` @ 7% | card borders, rules |
+| line-strong | `#FFFFFF` @ 13% | the tile border, timeline connector |
+| ink 1–4 | `#F2F3F5` · `#B6BAC1` · `#8A919C` · `#7A818C` | headings · body · labels · meta — 17.51 / 9.98 / 6.12 / 4.95 : 1, so every size clears AA |
+
+**Semantic colour** — one hue per layer of the system, repeated wherever that layer appears:
+
+| Token | Value | Contrast | Means | Where it shows |
+|---|---|---|---|---|
+| accent | `#E9A23B` | 8.98:1 | the bot acting: routing, decisions, the prompt being composed, "needs your approval" | eyebrow, steps 01 / 02 / 04, the `$` prompt, the self-improvement panel |
+| info | `#8FB4E8` | 9.13:1 | the prompt layer, which is text rather than action | step 03, `packs.py · front.py` |
+| passive | `#86909E` | 6.01:1 | stored or external state — nothing the bot decides | step 05, `memory.py` |
+| delivery | `#5FA877` | 6.81:1 | something that left the system | step 06, `channels.py`, the `ready` line in the terminal |
+
+Every value clears WCAG AA for text on the ground. Under simulated deuteranopia the closest
+pair is dE 6.9, below the 11 used when colour alone carries meaning — which is why the labels
+are always present, and why the lifecycle has a `colour = layer` key instead of a legend of
+unlabelled swatches.
 
 Type: **Inter** for display and body (weight ceiling 600, negative tracking on the wordmark),
 **JetBrains Mono** for labels, file paths and anything a machine prints. Both are OFL and are
