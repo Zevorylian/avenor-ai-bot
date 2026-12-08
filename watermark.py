@@ -172,9 +172,17 @@ def _mark_image(mark_path: str, box_h: int):
     return mark.resize((w, box_h), Image.LANCZOS)
 
 
+# Measured Gemini geometry: a 48x48 mark with a 96px right/bottom margin on a 1024 image,
+# i.e. ~4.7% of the short side and a ~9.4% inset. The first version used 7% and 2.4%, which
+# is why it looked like a sticker in the corner instead of a watermark.
+MARK_SIZE_RATIO = 0.047
+MARK_INSET_RATIO = 0.094
+MARK_OPACITY = 0.62
+
+
 def mark_rect(width: int, height: int, mark_w: int, mark_h: int) -> tuple:
     """Bottom-right placement for the stamp, inside the frame, never over the erase area."""
-    inset = max(6, round(min(width, height) * 0.024))
+    inset = max(8, round(min(width, height) * MARK_INSET_RATIO))
     right = width - inset
     bottom = height - inset
     return (max(0, right - mark_w), max(0, bottom - mark_h), right, bottom)
@@ -211,52 +219,58 @@ def _is_monochrome(mark, tol: int = 26) -> bool:
 
 
 def _stamp(img, label: str, mark_path: str) -> None:
-    """Draw the small translucent mark: icon only, re-inked to suit the artwork.
+    """Draw the small mark: the icon in its own colours, on a transparent background.
 
-    Gemini's watermark is legible on a bright sky and on a dark photo because the ink is
-    chosen for the pixels underneath, not fixed. That is what this does: sample the corner,
-    then draw the silhouette in the opposite tone with a soft halo of the other tone, so a
-    single-colour icon survives both light and dark art.
+    Two things changed after the owner's feedback and the measured Gemini geometry:
+
+    * the icon keeps the colours it was drawn in (dark body, white eyes) - it is NOT
+      re-inked, because that turned a mascot into a black or white blob;
+    * it is small and set well inside the corner, like Gemini's 48px mark with its 96px
+      margin, instead of a 7% sticker 24px from the edge.
+
+    Because a dark body disappears on a dark photo, a soft outline in the opposite tone is
+    drawn BEHIND the icon. That keeps the background transparent while making the shape
+    readable on light and dark artwork alike.
     """
     from PIL import Image, ImageDraw, ImageFilter
     w, h = img.size
     short = min(w, h)
-    size = max(14, round(short * 0.07))          # icon only, no wordmark
+    size = max(12, round(short * MARK_SIZE_RATIO))
     mark = _mark_image(mark_path, size)
     if mark is not None:
         mw, mh = mark.width, mark.height
     else:
-        font = _font(max(11, round(short * 0.030)))
+        font = _font(max(10, round(short * 0.026)))
         probe = ImageDraw.Draw(img)
         box = probe.textbbox((0, 0), label, font=font)
         mw, mh = int(box[2] - box[0]), int(box[3] - box[1])
     x0, y0, _x1, _y1 = mark_rect(w, h, mw, mh)
 
-    light_bg = _local_luminance(img, (x0, y0, x0 + mw, y0 + mh)) > 140
-    ink = (12, 12, 16) if light_bg else (255, 255, 255)
-    halo = (255, 255, 255) if light_bg else (0, 0, 0)
+    light_bg = _local_luminance(img, (x0, y0, x0 + mw, y0 + mh)) > 150
+    halo = (255, 255, 255) if not light_bg else (10, 10, 12)
+    ink = (10, 10, 12) if not light_bg else (255, 255, 255)
 
     layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
     if mark is not None:
-        if _is_monochrome(mark):
-            solid = Image.new("RGBA", mark.size, ink + (255,))
-            solid.putalpha(mark.getchannel("A"))
-            mark = solid
-        # A blurred halo of the opposite tone, so the icon separates from a background of
-        # the same brightness instead of dissolving into it.
-        glow = Image.new("RGBA", mark.size, halo + (0,))
-        glow.putalpha(mark.getchannel("A").point(lambda v: int(v * 0.55)))
-        glow = glow.filter(ImageFilter.GaussianBlur(max(1, size * 0.06)))
-        layer.alpha_composite(glow, (x0, y0))
-        alpha = mark.getchannel("A").point(lambda v: int(v * 0.90))
-        mark.putalpha(alpha)
-        layer.alpha_composite(mark, (x0, y0))
+        alpha = mark.getchannel("A")
+        # Outline: the silhouette grown by a couple of pixels, in the opposite tone.
+        grow = max(1, round(size * 0.035))
+        try:
+            grown = alpha.filter(ImageFilter.MaxFilter(grow * 2 + 1))
+        except Exception:  # noqa: BLE001
+            grown = alpha
+        grown = grown.filter(ImageFilter.GaussianBlur(grow * 0.45))
+        outline = Image.new("RGBA", mark.size, halo + (0,))
+        outline.putalpha(grown.point(lambda v: int(v * 0.85)))
+        layer.alpha_composite(outline, (x0, y0))
+        body = mark.copy()
+        body.putalpha(alpha.point(lambda v: int(v * MARK_OPACITY * 100 / 100)))
+        layer.alpha_composite(body, (x0, y0))
     else:
         d = ImageDraw.Draw(layer)
-        sh = max(1, round(short * 0.0015))
-        d.text((x0 + sh, y0 + sh), label, font=font,
-               fill=halo + (110,))
-        d.text((x0, y0), label, font=font, fill=ink + (200,))
+        sh = max(1, round(short * 0.0012))
+        d.text((x0 + sh, y0 + sh), label, font=font, fill=halo + (120,))
+        d.text((x0, y0), label, font=font, fill=ink + (int(255 * MARK_OPACITY),))
     img.alpha_composite(layer)
 
 

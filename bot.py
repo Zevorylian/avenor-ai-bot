@@ -812,6 +812,10 @@ IMAGE_STYLE = os.environ.get("IMAGE_STYLE", "false").strip().lower() in ("1", "t
 IMAGE_COOLDOWN = int(os.environ.get("IMAGE_COOLDOWN", "15") or "15")
 # Hard ceiling for one generation attempt across all models, so a turn can never hang.
 IMAGE_GEN_TIMEOUT = int(os.environ.get("IMAGE_GEN_TIMEOUT", "120") or "120")
+# A failed image is retried, not reported. The owner's rule: keep trying until a picture
+# exists, and never answer an image request with an error line.
+IMAGE_RETRY_GAP = float(os.environ.get("IMAGE_RETRY_GAP", "4") or "4")
+IMAGE_TURN_BUDGET = float(os.environ.get("IMAGE_TURN_BUDGET", "240") or "240")
 # Two hosts, two different products (pollinations/pollinations#11603, maintainer answer):
 #   * image.pollinations.ai - keyless, but throttled PER IP (1 image / 45s) and it does NOT
 #     read an Authorization header at all. On a cloud host the egress IP is shared, so the
@@ -822,7 +826,7 @@ IMAGE_GEN_TIMEOUT = int(os.environ.get("IMAGE_GEN_TIMEOUT", "120") or "120")
 # Bumped with every change to the image pipeline. /imagetest and the owner-visible failure
 # line print it, so "is my fix actually deployed?" is answered by the bot itself instead of
 # by guessing from a chat screenshot.
-IMAGE_PIPELINE_VERSION = "2026-12-08i"
+IMAGE_PIPELINE_VERSION = "2026-12-08j"
 IMAGE_API_LEGACY = "https://image.pollinations.ai"
 IMAGE_API_GEN = (os.environ.get("POLLINATIONS_IMAGE_BASE", "")
                  .strip().rstrip("/") or "https://gen.pollinations.ai")
@@ -5651,6 +5655,14 @@ def _note_image_error(reason: str, route: str = "") -> None:
 
 async def send_generated_image(bot, chat_id: int, prompt: str,
                                style: str = "", ratio=None, lang: str = "") -> bool:
+    """Make the picture and send it, retrying until it works.
+
+    It used to try once and let the caller apologise. A free-tier slot, a transient 5xx or
+    a slow upload is not a reason to tell the person "couldn't create that image" - the next
+    attempt four seconds later almost always lands. So: one visible "creating" line, then
+    attempts every IMAGE_RETRY_GAP seconds until the turn budget runs out. No failure
+    message is sent; the outcome is in the log.
+    """
     if not IMAGE_ENABLED or not prompt:
         log.info("image not attempted for chat %s (enabled=%s, prompt=%r)",
                  chat_id, IMAGE_ENABLED, (prompt or "")[:40])
@@ -5660,14 +5672,10 @@ async def send_generated_image(bot, chat_id: int, prompt: str,
         log.info("image skipped for chat %s - cooldown (%ds left)",
                  chat_id, int(IMAGE_COOLDOWN - (now - _LAST_IMAGE.get(chat_id, 0))))
         return False
-    # Stamped only after a successful send: it used to be stamped here, so one failed
-    # generation blocked every retry for IMAGE_COOLDOWN seconds for no reason.
     try:
         await bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_PHOTO)
     except Exception:  # noqa: BLE001
         pass
-    # A visible "creating" line, removed once the picture is sent. Silence during a 10-40s
-    # generation looked like the bot had ignored the request.
     status_msg = None
     try:
         status_msg = await bot.send_message(
@@ -5678,8 +5686,28 @@ async def send_generated_image(bot, chat_id: int, prompt: str,
                       hinglish="🎨 Image bana raha hoon…"))
     except Exception as e:  # noqa: BLE001
         log.debug("image status line failed: %s", e)
+
+    deadline = time.monotonic() + IMAGE_TURN_BUDGET
+    attempt = 0
     try:
-        return await _finish_generated_image(bot, chat_id, prompt, style, ratio, lang, now)
+        while True:
+            attempt += 1
+            if await _finish_generated_image(bot, chat_id, prompt, style, ratio, lang,
+                                             time.time()):
+                if attempt > 1:
+                    log.info("image arrived on attempt %d for chat %s", attempt, chat_id)
+                return True
+            if time.monotonic() + IMAGE_RETRY_GAP >= deadline:
+                log.warning("image: %d attempts failed for chat %s - giving up after %.0fs",
+                            attempt, chat_id, IMAGE_TURN_BUDGET)
+                return False
+            log.info("image attempt %d failed for chat %s - retrying in %.0fs", attempt,
+                     chat_id, IMAGE_RETRY_GAP)
+            try:
+                await bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_PHOTO)
+            except Exception:  # noqa: BLE001
+                pass
+            await asyncio.sleep(IMAGE_RETRY_GAP)
     finally:
         if status_msg is not None:
             try:
@@ -6349,11 +6377,12 @@ async def _do_image(u: Update, c: ContextTypes.DEFAULT_TYPE, prompt: str,
         return
     # No "Creating: ..." line any more: the upload action already says the picture is
     # coming, and the owner's rule is image alone, not image plus chatter.
+    # No apology line: send_generated_image retries until it has a picture. If every
+    # attempt failed the reason is in the log and on /diag, not in the chat.
     if not await send_generated_image(c.bot, chat_id, prompt, style, ratio,
                                       lang=detect_language(prompt)):
-        await _send_plain(c.bot, chat_id,
-                          "😕 Couldn't create that image right now. Please try again."
-                          + _owner_reason(u))
+        log.warning("image turn for chat %s ended without a picture%s", chat_id,
+                    _owner_reason(u).replace("\n", " "))
 
 
 async def cmd_image(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
@@ -7424,12 +7453,8 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
                 log.info("direct image turn for chat %s - text model skipped", chat_id)
                 if not await send_generated_image(c.bot, chat_id, _img_prompt,
                                                   lang=lang):
-                    await _send_plain(c.bot, chat_id, _msg(
-                        lang,
-                        en="Couldn't make that image right now. Try again in a minute.",
-                        hi="अभी image नहीं बन पाई. थोड़ी देर बाद दोबारा भेजिए.",
-                        hinglish="Abhi image nahi ban payi. Thodi der baad dobara bhejo.")
-                        + _owner_reason(u))
+                    log.warning("direct image turn for chat %s ended without a picture%s",
+                                chat_id, _owner_reason(u).replace("\n", " "))
                 return
             if media:
                 progress.set_stage("Reading")      # fetching + reading what they sent
@@ -8330,16 +8355,9 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
             # The image is generated AFTER the text is on screen, so a slow Pollinations
             # request never holds up the reply itself.
             if auto_image:
-                _img_ok = await send_generated_image(c.bot, chat_id, auto_image, lang=lang)
-                if not _img_ok and not clean:
-                    # The text was dropped and the image failed, so the turn would be
-                    # SILENT - which is how "no image, just chatter" was reported. One
-                    # short line, and only when nothing else was sent.
-                    await _send_plain(c.bot, chat_id, _msg(
-                        lang,
-                        en="Couldn't make that image right now. Try again in a minute.",
-                        hi="अभी image नहीं बन पाई. थोड़ी देर बाद दोबारा भेजिए.",
-                        hinglish="Abhi image nahi ban payi. Thodi der baad dobara bhejo."))
+                if not await send_generated_image(c.bot, chat_id, auto_image, lang=lang):
+                    log.warning("auto image for chat %s ended without a picture%s",
+                                chat_id, _owner_reason(u).replace("\n", " "))
             elif image_skip:
                 await _send_plain(c.bot, chat_id, _msg(
                     lang,
