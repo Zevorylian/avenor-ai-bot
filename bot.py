@@ -67,6 +67,14 @@ from packs import CORE, pick_packs, prompt_tokens_approx
 import channels as CH
 import front as FRONT
 
+# Avenor's own badge over the Pollinations lockup. Optional on purpose: if the helper is
+# missing or Pillow is absent, images are still sent - just with the third-party logo on
+# them - instead of the whole image path dying.
+try:
+    import watermark as _WM
+except Exception:  # noqa: BLE001
+    _WM = None
+
 # Optional: load a local .env so `cp .env.example .env` actually works for local dev. Python
 # does NOT read .env by itself - without this, a fresh local setup silently had no
 # BOT_TOKEN. Real deployments use the host's environment, and override=False never wins over
@@ -800,6 +808,14 @@ IMAGE_SAFE = os.environ.get("IMAGE_SAFE", "true").strip().lower() in ("1", "true
 IMAGE_STYLE = os.environ.get("IMAGE_STYLE", "false").strip().lower() in ("1", "true", "yes", "on")
 IMAGE_COOLDOWN = int(os.environ.get("IMAGE_COOLDOWN", "15") or "15")
 IMAGE_REFERRER = os.environ.get("IMAGE_REFERRER", "avenor-ai").strip() or "avenor-ai"
+# Pollinations stamps its own lockup into the bottom-right corner of every free image and
+# IGNORES nologo=true there (pollinations/pollinations PR #13036, merged 2026-08-04), so the
+# parameter below cannot remove it. watermark.py covers that exact corner with Avenor's
+# badge instead. Set IMAGE_WATERMARK=false to send the image exactly as received.
+IMAGE_WATERMARK = (os.environ.get("IMAGE_WATERMARK", "true").strip().lower()
+                   in ("1", "true", "yes", "on"))
+IMAGE_WATERMARK_FILE = (os.environ.get("IMAGE_WATERMARK_FILE", "").strip()
+                        or (_WM.find_mark() if _WM else ""))
 # Optional style / shape words right after /image:
 #   /image anime a girl in a garden   |   /image photo a cup of chai   |   /image tall a poster
 IMAGE_PRESETS = {
@@ -5245,6 +5261,17 @@ def parse_image_args(args: list):
     return style, ratio, " ".join(rest).strip()
 
 
+def _brand_image(data: bytes) -> bytes:
+    """Cover the Pollinations lockup with Avenor's badge. Never raises, never drops an image.
+
+    Every caller of generate_image() goes through here - Telegram /image, the automatic
+    image the model asks for, and Discord /image - so no path can ship a third-party logo.
+    """
+    if not IMAGE_WATERMARK or _WM is None or not data:
+        return data
+    return _WM.apply_brand(data, IMAGE_WATERMARK_FILE, enabled=True)
+
+
 async def generate_image(prompt: str, style: str = "", ratio=None):
     """Return image bytes from Pollinations (free tier). Tries each free model in turn,
     with a short backoff on rate-limit (402/429) and server errors."""
@@ -5268,7 +5295,8 @@ async def generate_image(prompt: str, style: str = "", ratio=None):
                   "seed": random.randint(1, 2_147_483_647), "private": "true",
                   "referrer": IMAGE_REFERRER}
         if POLLINATIONS_API_KEY:
-            params["nologo"] = "true"        # watermark removal needs an account
+            params["nologo"] = "true"        # ignored by the legacy endpoint now; kept
+                                             # for older deployments (see watermark.py)
         if IMAGE_SAFE:
             params["safe"] = "true"          # strict NSFW filter (family bot)
         url = f"https://image.pollinations.ai/prompt/{enc}?" + urllib.parse.urlencode(params)
@@ -5276,7 +5304,7 @@ async def generate_image(prompt: str, style: str = "", ratio=None):
             try:
                 r = await HTTP_IMG.get(url, headers=headers, follow_redirects=True)
                 if r.status_code == 200 and len(r.content or b"") > 1000:
-                    return r.content
+                    return _brand_image(r.content)
                 if r.status_code in (402, 429):          # rate / payment gate - back off
                     await asyncio.sleep(min(20.0, 5.0 * (2 ** attempt)))
                     continue
