@@ -1,8 +1,4 @@
-<p align="center">
-  <img src="assets/banner.png" alt="Avenor AI — self-hosted Telegram AI assistant: Hindi, Hinglish, English, live web, real files" width="100%">
-</p>
-
-<h1 align="center">Avenor AI</h1>
+![Avenor AI — self-hosted Telegram AI assistant](assets/avenor-hero.png)
 
 <p align="center">
   <b>Self-hosted Telegram AI assistant.</b> It answers in Hindi, Hinglish or English, reads the live web,
@@ -69,7 +65,7 @@ deployable `bot.py`.
 
 ## Demo
 
-![Quick start in a terminal: clone, install, run](assets/quickstart.gif)
+![Quick start in a terminal: clone, install, run](assets/avenor-demo.gif)
 
 *From an empty machine to a running bot. The `INFO` lines are abbreviated from the bot's own boot log
 lines in `bot.py`.*
@@ -158,7 +154,7 @@ scan, and an SSRF guard on every outbound fetch.
 
 ## Architecture
 
-![Request lifecycle: inbound, classify, compose the prompt, answer with tools, persist, deliver — plus the owner-approved self-improvement loop](assets/architecture.png)
+![Request lifecycle: inbound, classify, compose the prompt, answer with tools, persist, deliver — plus the owner-approved self-improvement loop](assets/avenor-lifecycle.png)
 
 Every step in that picture maps to a real file or a real code path in this repository:
 
@@ -635,10 +631,10 @@ avenor-ai-bot/
 ├── memory.py                 The JSON store + the optional Postgres mirror + the /db check
 ├── watermark.py              Avenor's badge over the Pollinations lockup
 ├── assets/
-│   ├── banner.png            README banner
-│   ├── architecture.png      README architecture diagram
-│   ├── quickstart.gif        README demo
-│   └── avenor_mark.png       The mascot (also used as the bot's mark)
+│   ├── avenor-hero.png       README hero
+│   ├── avenor-lifecycle.png  README request-lifecycle diagram
+│   ├── avenor-demo.gif       README quick-start demo
+│   └── avenor_mark.png       The mascot (also used by watermark.py)
 ├── .github/workflows/        changelog Action (see "What reaches #changelog")
 ├── .github/scripts/          the filter behind it (stdlib only, --dry-run)
 ├── requirements.txt          Dependencies, each pin with the reason it is pinned
@@ -674,6 +670,26 @@ pure or I/O-isolated by design), **`bot.py` only wires I/O**. New pure helpers g
 handlers go into `bot.py`. And one hard rule from this project's own history: *never define a helper
 inside an `if`/`try` block* — that is exactly how `_start_listening` became invisible to `on_ready` and
 kept the bot out of a voice channel for three deploys.
+
+### Brand assets
+
+The README images are rendered, not hand-drawn, and the palette is a decision rather than a
+default. Violet belongs to the **mark only** — it is never used as a UI accent, because
+violet-on-near-black is the standard AI-product look and says nothing about this project.
+The single accent is a warm marigold, the complement of the mark, used only where something
+is live or needs attention.
+
+| Role | Value | Where |
+|---|---|---|
+| Ground | `#0C0D0F` | every image |
+| Surface | `#111214` | cards, the mark's tile |
+| Text | `#F2F3F5` · `#B6BAC1` · `#7C828C` | headings · body · labels |
+| Accent | `#E9A23B` | eyebrow, step numbers, the `$` prompt, the ready line |
+| Mark | violet gradient | the logo tile, and nowhere else |
+
+Type: **Inter** for display and body (weight ceiling 600, negative tracking on the wordmark),
+**JetBrains Mono** for labels, file paths and anything a machine prints. Both are OFL and are
+used at render time only — no font files are committed.
 
 **Tests.** This repository does not ship a test suite yet. The pure modules are written so one can be
 added without a network or a Telegram token; until then, treat `/doctor`, `/diag` and `/status` as the
