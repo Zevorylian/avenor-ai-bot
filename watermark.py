@@ -110,6 +110,46 @@ def _mark_image(mark_path: str, box_h: int):
     return mark.resize((w, box_h), Image.LANCZOS)
 
 
+def badge_rect(width: int, height: int, content_w: int = 0) -> dict:
+    """Where Avenor's badge sits, sized so it CANNOT leave part of a corner watermark showing.
+
+    Two things drive the size: the upstream lockup rectangle (so the cover is always at least
+    that big, in both directions) and a brand minimum, because a badge smaller than the thing
+    it hides is how the first version shipped a half-covered logo. The badge is pulled one
+    notch closer to the corner than the lockup so its 1-2px black outline is swallowed too.
+    """
+    short = min(width, height)
+    box = lockup_box(width, height)
+    pad = max(4, round(short * 0.008))
+    # Sit closer to the edge than the lockup does: the rounded corner of the badge cuts a
+    # square out of its own corner, and the lockup's bottom-right corner must stay inside
+    # that cut. With a wider gap the radius can be bigger and the badge still covers it.
+    inset = max(4, min(round(short * 0.010), max(4, box["margin"] - 8)))
+    w = max(box["width"] + pad * 2, round(short * 0.28), content_w + pad * 4)
+    h = max(box["height"] + pad * 2, round(short * 0.075))
+    w = max(1, min(w, width - inset * 2))
+    h = max(1, min(h, height - inset * 2))
+    right, bottom = width - inset, height - inset
+    return {"left": right - w, "top": bottom - h, "right": right, "bottom": bottom,
+            "width": w, "height": h, "inset": inset}
+
+
+def status(mark_path: str = "", enabled: bool = True) -> dict:
+    """One line of truth for /diag: is the badge actually going to be drawn in THIS process."""
+    pillow = None
+    try:
+        import PIL
+        pillow = getattr(PIL, "__version__", "installed")
+    except Exception:  # noqa: BLE001
+        pillow = None
+    return {"enabled": bool(enabled and pillow),
+            "requested": bool(enabled),
+            "pillow": pillow,
+            "mark": os.path.basename(mark_path) if mark_path else "",
+            "reason": ("" if (enabled and pillow) else
+                       ("IMAGE_WATERMARK=false" if not enabled else "Pillow is not installed"))}
+
+
 def apply_brand(data: bytes, mark_path: str = "", label: str = "AVENOR",
                 enabled: bool = True) -> bytes:
     """Cover the Pollinations lockup corner with Avenor's badge and return JPEG bytes.
@@ -121,7 +161,7 @@ def apply_brand(data: bytes, mark_path: str = "", label: str = "AVENOR",
     try:
         from PIL import Image, ImageDraw
     except Exception as e:  # noqa: BLE001
-        log.info("image brand: Pillow missing (%s) - sending unbranded", str(e)[:60])
+        log.warning("image brand: Pillow missing (%s) - sending UNBRANDED image", str(e)[:60])
         return data
     try:
         src = Image.open(io.BytesIO(data))
@@ -132,36 +172,34 @@ def apply_brand(data: bytes, mark_path: str = "", label: str = "AVENOR",
             return data
 
         box = lockup_box(w, h)
-        short = min(w, h)
-        pad = max(4, round(short * 0.008))
-        # The badge must be at least as big as the lockup it covers, in BOTH directions.
-        need_w = box["width"] + pad * 2
-        need_h = box["height"] + pad * 2
-        badge_h = max(need_h, round(short * 0.042))
-        badge_h = min(badge_h, h - box["margin"] * 2)
-
-        mark = _mark_image(mark_path, max(8, round(badge_h * 0.56)))
+        mark = _mark_image(mark_path, max(8, round(min(w, h) * 0.042)))
         if mark is not None:
             content_w = mark.width
         else:
-            font = _font(max(8, round(badge_h * 0.44)))
-            probe = ImageDraw.Draw(img)
-            tracking = max(1.0, badge_h * 0.06)
-            content_w = int(_tracked_width(probe, label, font, tracking))
+            probe_font = _font(max(8, round(min(w, h) * 0.033)))
+            content_w = int(_tracked_width(ImageDraw.Draw(img), label, probe_font,
+                                           max(1.0, min(w, h) * 0.0045)))
 
-        badge_w = max(need_w, content_w + pad * 4)
-        badge_w = min(badge_w, w - box["margin"] * 2)
-        badge_h = max(1, min(badge_h, h - box["margin"] * 2))
+        rect = badge_rect(w, h, content_w)
+        # A rounded rectangle leaves a square notch at each corner. Keep the radius small
+        # enough that the lockup's bottom-right corner stays INSIDE the shape - this is the
+        # exact sliver that showed a piece of the old logo in the first version.
+        gap = min(rect["right"] - (box["left"] + box["width"]),
+                  rect["bottom"] - (box["top"] + box["height"]))
+        radius = max(2, min(rect["height"] // 3, int(max(0, gap) / 0.4142 * 0.8)))
+        x0, y0, right, bottom = rect["left"], rect["top"], rect["right"], rect["bottom"]
+        badge_w, badge_h = rect["width"], rect["height"]
+        log.info("image brand: %dx%d -> badge %dx%d at (%d,%d)", w, h,
+                 badge_w, badge_h, x0, y0)
 
-        # Reach `pad` past the lockup on the right and bottom edges as well, so the cover
-        # also swallows its 1-2px black outline instead of leaving a bright rim.
-        right = min(w - 1, w - box["margin"] + pad)
-        bottom = min(h - 1, h - box["margin"] + pad)
-        x0, y0 = max(0, right - badge_w), max(0, bottom - badge_h)
+        if mark is not None:
+            mark = _mark_image(mark_path, max(8, round(badge_h * 0.52))) or mark
+        else:
+            font = _font(max(8, round(badge_h * 0.40)))
+            tracking = max(1.0, badge_h * 0.055)
 
         layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
         d = ImageDraw.Draw(layer)
-        radius = badge_h // 2
         d.rounded_rectangle([x0, y0, right, bottom], radius=radius,
                             fill=PILL_FILL, outline=HAIRLINE, width=1)
 

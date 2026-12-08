@@ -816,6 +816,21 @@ IMAGE_WATERMARK = (os.environ.get("IMAGE_WATERMARK", "true").strip().lower()
                    in ("1", "true", "yes", "on"))
 IMAGE_WATERMARK_FILE = (os.environ.get("IMAGE_WATERMARK_FILE", "").strip()
                         or (_WM.find_mark() if _WM else ""))
+
+
+def _image_brand_status() -> dict:
+    """Is the badge really going to be drawn in THIS process? /diag must never guess."""
+    if _WM is None:
+        return {"enabled": False, "requested": IMAGE_WATERMARK, "pillow": None, "mark": "",
+                "reason": "watermark.py is missing from the deployment"}
+    return _WM.status(IMAGE_WATERMARK_FILE, IMAGE_WATERMARK)
+
+
+def _image_brand_line() -> str:
+    st = _image_brand_status()
+    if st["enabled"]:
+        return (f"on (Pillow {st['pillow']}, mark: {st['mark'] or 'AVENOR wordmark'})")
+    return "OFF - " + (st.get("reason") or "unknown reason")
 # Optional style / shape words right after /image:
 #   /image anime a girl in a garden   |   /image photo a cup of chai   |   /image tall a poster
 IMAGE_PRESETS = {
@@ -5676,6 +5691,7 @@ def _feature_report() -> dict:
         "voice_replies_tts": tts,
         "voice_transcription_stt": stt,
         "image_generation": bool(IMAGE_ENABLED),
+        "image_branding": bool(_image_brand_status()["enabled"]),
         "web_research": bool(RESEARCH_ENABLED),
         "memory": MEM is not None,
         "reminders": bool(RUN_TELEGRAM and BOT_TOKEN),
@@ -5693,6 +5709,7 @@ def _log_feature_report() -> None:
     on = [k for k, v in r.items() if v]
     off = [k for k, v in r.items() if not v]
     log.info("features ON : %s", ", ".join(on) or "(none)")
+    log.info("image badge: %s", _image_brand_line())
     log.warning("features OFF: %s", ", ".join(off) or "(none)")
     for name, why in (
             ("discord", "DISCORD_TOKEN is not set, or RUN_DISCORD=false"),
@@ -13266,6 +13283,7 @@ async def cmd_diag(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
              "🌐 Pollinations text fallback: "
              + ("ON (opt-in)" if POLLINATIONS_TEXT_ENABLED else "off (opt-in only)"),
              f"🖼 Vision: {'on' if client is not None else 'off (no Gemini key)'}",
+             "🏷 Image badge: " + _image_brand_line(),
              "🎧 Discord voice: " + _voice_status_line(),
              "🔇 Discord intents: " + (_DISCORD_STATE.get("degraded") or "full"),
              "👋 Discord welcome: " + (

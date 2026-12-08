@@ -70,6 +70,11 @@ def test_watermark_corner_is_covered():
     corner_after = _region_mean(after, box["left"], box["top"],
                                 box["left"] + box["width"], box["top"] + box["height"])
     assert corner_after < 90, f"lockup corner still bright: {corner_after:.1f}"
+    # The rounded badge must not leave the lockup's own bottom-right corner in the notch -
+    # that sliver is exactly what leaked in the first version.
+    edge = _region_mean(after, box["left"] + box["width"] - 8, box["top"] + box["height"] - 8,
+                        box["left"] + box["width"], box["top"] + box["height"])
+    assert edge < 120, f"badge notch leaks the lockup corner: {edge:.1f}"
     # The artwork elsewhere is untouched.
     away_before = _region_mean(before, 40, 40, 200, 200)
     away_after = _region_mean(after, 40, 40, 200, 200)
@@ -118,6 +123,39 @@ def test_missing_mark_file_falls_back_to_wordmark():
     out = watermark.apply_brand(raw, mark_path="/nonexistent/avenor_mark.png")
     assert out != raw
     assert Image.open(io.BytesIO(out)).size == (1024, 1024)
+
+
+def test_badge_never_smaller_than_the_lockup():
+    """The first version drew a badge smaller than the watermark it was hiding."""
+    for w, h in ((1024, 1024), (1024, 1536), (1536, 1024), (1024, 576), (512, 512)):
+        box = watermark.lockup_box(w, h)
+        rect = watermark.badge_rect(w, h)
+        # The badge must swallow the lockup AND its 2px black outline on every edge.
+        assert rect["left"] <= box["left"] - 2, (w, h, box, rect)
+        assert rect["top"] <= box["top"] - 2, (w, h, box, rect)
+        assert rect["right"] >= box["left"] + box["width"] + 2, (w, h, box, rect)
+        assert rect["bottom"] >= box["top"] + box["height"] + 2, (w, h, box, rect)
+        assert rect["left"] >= 0 and rect["top"] >= 0, (w, h, rect)
+
+
+def test_oversized_or_shifted_lockup_is_still_covered():
+    """Pollinations can grow or nudge its lockup; the cover must not depend on exact pixels."""
+    for scale, shift in ((1.3, 0), (1.5, 12), (1.2, 24)):
+        w = h = 1024
+        img = Image.new("RGB", (w, h), (60, 70, 80))
+        d = ImageDraw.Draw(img)
+        box = watermark.lockup_box(w, h)
+        lw = int(box["width"] * scale)
+        lh = int(box["height"] * scale)
+        left = max(0, box["left"] - shift)
+        top = max(0, box["top"] - shift)
+        d.rectangle([left, top, left + lw, top + lh], fill=(255, 255, 255))
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=95)
+        out = watermark.apply_brand(buf.getvalue())
+        after = Image.open(io.BytesIO(out))
+        mean = _region_mean(after, left, top, min(w, left + lw), min(h, top + lh))
+        assert mean < 120, f"scale {scale} shift {shift} left visible watermark: {mean:.1f}"
 
 
 if __name__ == "__main__":
