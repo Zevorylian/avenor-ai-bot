@@ -389,9 +389,16 @@ def _flush() -> None:
 def _shrink_for_mirror(payload: str, limit: int) -> str:
     """A copy of the store that fits `limit`, or '' when it cannot be done without loss.
 
-    Order matters: the pending-delete queue is transient (it is re-derived), then the OLDEST
-    notes go, then empty chats. User records, chats with activity, reminders and counters are
-    never dropped - a mirror that silently forgets people is worse than no mirror.
+    Order matters: the OLDEST notes go first, then empty chats. User records, chats with
+    activity, reminders, counters and the pending-delete queue are never dropped - a mirror
+    that silently forgets people is worse than no mirror.
+
+    The delete queue used to be wiped here on the theory that it was "re-derived". It is
+    NOT: add_delete() is the only writer and it runs when a message is sent, so the mirrored
+    copy is the ONLY record of a message that still has to be removed. Wiping it meant that
+    after a redeploy - which is exactly when this copy is restored - every self-deleting
+    nudge and join message stayed in the channel for good. The queue is bounded by
+    MAX_DELETES, so it is never what makes the store too big.
     """
     if len(payload.encode()) <= limit:
         return payload
@@ -399,7 +406,6 @@ def _shrink_for_mirror(payload: str, limit: int) -> str:
         data = json.loads(payload)
     except Exception:  # noqa: BLE001
         return ""
-    data["deletes"] = {}                       # transient queue, re-derived from Telegram
     body = json.dumps(data, ensure_ascii=False)
     if len(body.encode()) <= limit:
         return body

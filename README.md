@@ -7,7 +7,7 @@ change. One bot file plus a prompt module, one JSON store, no database to run.
 - **Bot:** [@AvenorAIBot](https://t.me/AvenorAIBot)
 - **Group:** [Avenor Club](https://t.me/AvenorClub)
 - **Channels:** [Avenor Lab](https://t.me/AvenorLab) · [Avenor Feed](https://t.me/AvenorFeed)
-- **Repository:** [github.com/Zevorylian/avenor-ai-telegram-bot](https://github.com/Zevorylian/avenor-ai-telegram-bot)
+- **Repository:** [github.com/Zevorylian/avenor-ai-bot](https://github.com/Zevorylian/avenor-ai-bot)
 - **Developer:** Deepak Danodia — [@Zevorylian](https://github.com/Zevorylian)
 - **Licence:** MIT — see [LICENSE](LICENSE)
 
@@ -58,9 +58,9 @@ construction are used now.
 
 The model is explicitly told **not** to write the book itself — a fabricated book is worse than
 no book. Hindi/Bengali/Tamil books also come out as a real **PDF**: the vector writer is Latin-1
-only, so those pages are rendered as images with the bundled Noto Devanagari font (see
-`assets/`) and wrapped in a PDF. Only if no font is present does a `.txt` win over a PDF full of
-question marks. A title that is still in
+only, so those pages are rendered as images with a Devanagari font (looked for in `assets/`
+first, then the host's Noto/Lohit paths) and wrapped in a PDF. Only if no font is present does a
+`.txt` win over a PDF full of question marks. A title that is still in
 copyright gets an honest line and a legal link (Open Library / publisher) — shadow libraries are
 deliberately not wired in.
 
@@ -89,14 +89,14 @@ scan, and an SSRF guard on every outbound fetch.
 | Telegram | python-telegram-bot 22.8 |
 | AI | `google-genai` — Gemini chain, Groq fallback, Pollinations last resort |
 | Storage | One JSON file, debounced atomic writes |
-| Discord | discord.py 2.4 (optional, same process) |
+| Discord | discord.py 2.7.1+ (optional, same process; 2.7.1 is the DAVE floor for voice) |
 | Hosting | Render, Docker, or any VPS |
 
 | File | What lives there |
 |---|---|
 | `bot.py` | Handlers, commands, model chain, research, file building, self-improvement |
 | `packs.py` | The prompt: 12 always-on CORE rules plus the packs each message needs |
-| `assets/` | The bundled Noto Devanagari font (OFL) used for Hindi/regional PDFs |
+| `assets/` | `avenor_mark.png`, the image badge. No font is bundled: Hindi PDFs need a host font |
 | `memory.py` | The JSON store: users, chats, notes, reminders, profiles |
 | `.env.example` | Every setting, with its default |
 | `privacy-policy.md` | What is stored and what leaves the server |
@@ -106,8 +106,8 @@ scan, and an SSRF guard on every outbound fetch.
 ## Quick start
 
 ```bash
-git clone https://github.com/Zevorylian/avenor-ai-telegram-bot.git
-cd avenor-ai-telegram-bot
+git clone https://github.com/Zevorylian/avenor-ai-bot.git
+cd avenor-ai-bot
 pip install -r requirements.txt
 cp .env.example .env          # then fill in BOT_TOKEN and GEMINI_API_KEY
 python bot.py
@@ -365,9 +365,10 @@ The bot can propose a change to its own source. It can never apply one on its ow
 1. `/brain` (owner, private chat) shows the failures it recorded: a denied capability, a wrong skip, a
    promised file that was never attached, a provider outage.
 2. `/improve [topic]` writes **one** hunk — exact old lines, exact new lines, one line of reasoning.
-3. The hunk is validated before you see it: the file must be on an allowlist (`bot.py`, `memory.py`,
-   `README.md`, `.env.example`), the old block must match exactly once, the hunk must be under
-   `IMPROVE_MAX_LINES`, and it may not contain `subprocess`/`eval`/`exec` or anything secret-shaped.
+3. The hunk is validated before you see it: the file must be on an allowlist (`bot.py`, `channels.py`,
+   `packs.py`, `memory.py`, `README.md`, `.env.example`), the old block must match exactly once, the
+   hunk must be under `IMPROVE_MAX_LINES`, and it may not contain `subprocess`/`eval`/`exec` or
+   anything secret-shaped.
 4. You get a diff with **Apply & commit** / **Reject**.
 5. Apply re-validates, applies to a temp copy, runs `ast.parse` and `py_compile`, and only then commits
    through the GitHub API. Any failure means nothing is written.
@@ -563,13 +564,13 @@ avenor-ai-bot/
 
 | Fact | Number |
 |---|---|
-| `bot.py` | 15,863 lines, 737 KB, 541 functions |
+| `bot.py` | 17,154 lines, 808 KB, 571 functions |
 | AST parse (once, then cached as `.pyc`) | 459 ms |
 | Cold import of the whole bot | 3.1–4.1 s |
 | of which **third-party** (`google.genai`, `telegram`, `aiohttp`) | ~2.5 s |
 | of which **`bot.py` itself** (compile + execute) | ~0.5 s, once |
 
-Splitting 737 KB into ten modules cannot save the 2.5 s that third-party imports cost, and it
+Splitting 808 KB into ten modules cannot save the 2.5 s that third-party imports cost, and it
 would cost ~0.5 s only on the very first run of a fresh container. Import cost is set by how
 eagerly a package wires its submodules, not by how much code a project has ([The Import Tax,
 arXiv 2609.02753](https://arxiv.org/html/2609.02753v1)). For a long-running async process that
@@ -584,7 +585,8 @@ Two things a split would actively break:
    one thing to deploy.
 
 So the rule is: **pure logic lives in a module** (`packs.py`, `channels.py`, `memory.py` are all
-pure and unit-tested), **`bot.py` only wires I/O**. New pure helpers go into a module; new
+pure and importable on a bare interpreter; `tests/` covers `memory.py` and `watermark.py`),
+**`bot.py` only wires I/O**. New pure helpers go into a module; new
 handlers go into `bot.py`. And one hard rule from this project's own history: *never define a
 helper inside an `if`/`try` block* — that is exactly how `_start_listening` became invisible to
 `on_ready` and kept the bot out of a voice channel for three deploys.

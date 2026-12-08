@@ -197,25 +197,20 @@ def _local_luminance(img, rect) -> float:
         return 128.0
 
 
-def _is_monochrome(mark, tol: int = 26) -> bool:
-    """True when the logo has no colour of its own, so it can be re-inked safely.
+def _stamp_colours(light_bg: bool) -> tuple:
+    """(ink, shadow) for the wordmark fallback, chosen to READ on the artwork under it.
 
-    A coloured logo must never be tinted - the operator's brand colours are not ours to
-    change. A single-colour silhouette (which is what the bundled mascot is) can be drawn
-    in whichever ink the background needs.
+    The ink must contrast with the background; the shadow is the opposite-ish tone that
+    gives it depth. These were inverted in dfbfc53 (`ink` picked by `not light_bg`), which
+    drew white text on a light corner and near-black text on a dark one - an invisible
+    label. It only shows when assets/avenor_mark.png is missing or unreadable, which is
+    exactly the deployment where nobody is looking at the corner closely.
+
+    Pure and total, so the polarity can be asserted without Pillow.
     """
-    try:
-        px = mark.convert("RGBA")
-        small = px.resize((32, 32))
-        data = [p for p in small.getdata() if p[3] > 40]
-        if not data:
-            return False
-        for r, g, b, _a in data:
-            if max(r, g, b) - min(r, g, b) > tol:
-                return False
-        return True
-    except Exception:  # noqa: BLE001
-        return False
+    if light_bg:
+        return (10, 10, 12), (0, 0, 0)
+    return (255, 255, 255), (255, 255, 255)
 
 
 def _stamp(img, label: str, mark_path: str) -> None:
@@ -246,8 +241,7 @@ def _stamp(img, label: str, mark_path: str) -> None:
     x0, y0, _x1, _y1 = mark_rect(w, h, mw, mh)
 
     light_bg = _local_luminance(img, (x0, y0, x0 + mw, y0 + mh)) > 150
-    shadow_ink = (255, 255, 255) if not light_bg else (0, 0, 0)
-    ink = (10, 10, 12) if not light_bg else (255, 255, 255)
+    ink, shadow_ink = _stamp_colours(light_bg)
 
     layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
     if mark is not None:
