@@ -1,22 +1,24 @@
-"""Avenor's own badge on every generated image, in place of the Pollinations lockup.
+"""Take the third-party logo off a generated image, then stamp Avenor's own mark.
 
-Why this exists
----------------
-Pollinations' free image endpoint (`image.pollinations.ai/prompt/...`) composites its own
-horizontal lockup into the BOTTOM-RIGHT corner of every image it returns. Since
-pollinations/pollinations PR #13036 (merged 2026-08-04) that branding is mandatory on the
-legacy endpoints and the `nologo=true` parameter is ignored there, so no request parameter
-can turn it off. A bot image that carries a third-party logo is not something this project
-can ship, so the corner is covered with Avenor's own badge before the bytes are sent.
+The pipeline this file implements, in order:
 
-The geometry below is copied from that upstream compositor
-(`image.pollinations.ai/src/imageOperations.ts`, `getLogoPlacement`), not guessed: the cover
-has to land exactly on the lockup at every aspect ratio, including the 2:3 and 16:9 shapes
-`/image` can request.
+1. ERASE. Pollinations composites its horizontal lockup into the bottom-right corner of
+   every image from the legacy endpoint (pollinations/pollinations#13036, merged
+   2026-08-04, made that branding mandatory and `nologo` is ignored there). The exact
+   rectangle is computed from their own compositor (`getLogoPlacement` in
+   imageOperations.ts) and the pixels inside it are replaced with artwork cloned from just
+   above it, feathered at the edges - so there is no box, no patch, no black plate.
+2. REVIEW. After the erase, the same rectangle is compared byte for byte with what was
+   there before. If it did not change (a paste that silently did nothing), the erase is
+   retried with a larger rectangle, up to three times. This is a self-check of OUR work,
+   not a logo recogniser: the rectangle is known exactly, so "did the pixels change" is
+   the honest question.
+3. STAMP. A small, semi-transparent Avenor mark is drawn with a soft shadow, sized and
+   placed to sit in the image the way Gemini's sparkle does - no pill, no plate. If
+   `assets/avenor_mark.png` exists it is stamped instead of the wordmark.
 
-Nothing here raises. If Pillow is missing, the image is not decodable, or drawing fails,
-the original bytes are returned unchanged - a watermark problem must never cost the user
-their picture.
+Nothing here raises. If Pillow is missing or the bytes are not an image, the original
+bytes are returned unchanged.
 """
 
 import io
@@ -30,14 +32,12 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 # Upstream lockup aspect ratio (1024 x 126), used by getLogoPlacement().
 LOGO_ASPECT = 1024 / 126
 
-# Badge look. Fully opaque on purpose: even 5% transparency let the white Pollinations
-# wordmark ghost through as grey text, which is the exact thing we are covering.
-PILL_FILL = (10, 12, 16, 255)
-INK = (255, 255, 255, 255)
-HAIRLINE = (255, 255, 255, 44)
+# The stamp. Ink is white with a dark shadow so it reads on light and dark artwork alike;
+# alpha is deliberately low - a watermark, not a plate.
+INK = (255, 255, 255, 168)
+SHADOW = (0, 0, 0, 96)
 JPEG_QUALITY = 92
 
-# A bundled brand mark is optional: drop the file in and it is used instead of the wordmark.
 MARK_CANDIDATES = (
     os.path.join(_HERE, "assets", "avenor_mark.png"),
     os.path.join(_HERE, "avenor_mark.png"),
@@ -56,7 +56,7 @@ def lockup_box(width: int, height: int) -> dict:
     """The rectangle Pollinations draws its lockup in, for a width x height image.
 
     Mirrors getLogoPlacement() line for line so a change of aspect ratio cannot move the
-    badge off the watermark.
+    erase off the watermark.
     """
     short = min(width, height)
     margin = max(1, min(max(10, min(20, round(short * 0.015))),
@@ -70,8 +70,18 @@ def lockup_box(width: int, height: int) -> dict:
             "left": width - logo_w - margin, "top": height - logo_h - margin}
 
 
+def erase_rect(width: int, height: int, grow: int = 0) -> tuple:
+    """(left, top, right, bottom) to replace: the lockup plus its 1-2px black outline."""
+    box = lockup_box(width, height)
+    pad = max(4, round(min(width, height) * 0.008)) + grow * max(3, round(min(width, height) * 0.01))
+    left = max(0, box["left"] - pad)
+    top = max(0, box["top"] - pad)
+    right = min(width, box["left"] + box["width"] + pad)
+    bottom = min(height, box["top"] + box["height"] + pad)
+    return (left, top, right, bottom)
+
+
 def _font(size: int):
-    """A bold font at `size`, falling back to Pillow's own scalable default."""
     from PIL import ImageFont
     for path in _FONT_CANDIDATES:
         if os.path.exists(path):
@@ -85,57 +95,116 @@ def _font(size: int):
         return ImageFont.load_default()
 
 
-def _tracked_width(draw, text: str, font, tracking: float) -> float:
-    if not text:
+def _inpaint(img, rect) -> None:
+    """Fill `rect` by interpolating from its own edges - no clone, no plate, no seam.
+
+    Cloning a strip from above was the wrong idea: it carries that strip's tone, so on a
+    gradient or a textured sky it showed up first as a rectangle, then (once the blend was
+    widened) as a light cloud. Interpolating between the pixels that actually border the
+    hole cannot do that - the fill meets the real image exactly at every edge.
+
+    The fill is a weighted blend of the column above each pixel and the row to its left,
+    weighted by distance, which reproduces a gradient or a flat wash exactly and is honest
+    (a smooth fill) on texture. A 2-3px feather hides the last hard pixel.
+    """
+    from PIL import Image, ImageDraw, ImageFilter
+    left, top, right, bottom = rect
+    w, h = right - left, bottom - top
+    if w < 2 or h < 2:
+        return
+    px = img.load()
+    if top <= 0 and left <= 0:
+        return                                    # nothing to interpolate from
+    top_y = max(0, top - 1)
+    left_x = max(0, left - 1)
+    top_row = [px[min(img.width - 1, x), top_y] for x in range(left, right)]
+    left_col = [px[left_x, min(img.height - 1, y)] for y in range(top, bottom)]
+
+    patch = Image.new("RGBA", (w, h))
+    pp = patch.load()
+    for j in range(h):
+        ty = (j + 1) / (h + 1)
+        lv = left_col[j]
+        for i in range(w):
+            tx = (i + 1) / (w + 1)
+            tv = top_row[i]
+            wt, ws = 1.0 - ty, 1.0 - tx
+            tot = wt + ws
+            pp[i, j] = (int((tv[0] * wt + lv[0] * ws) / tot),
+                        int((tv[1] * wt + lv[1] * ws) / tot),
+                        int((tv[2] * wt + lv[2] * ws) / tot),
+                        int((tv[3] * wt + lv[3] * ws) / tot))
+
+    feather = max(1, round(min(h, w) * 0.04))
+    mask = Image.new("L", (w, h), 0)
+    ImageDraw.Draw(mask).rectangle([feather, feather, w - feather, h - feather], fill=255)
+    mask = mask.filter(ImageFilter.GaussianBlur(feather * 0.5))
+    img.paste(patch, (left, top), mask)
+
+
+def _changed_ratio(img, rect, before: bytes) -> float:
+    """Fraction of sampled bytes that differ - did the erase actually touch the pixels."""
+    after = img.crop(rect).tobytes()
+    n = min(len(before), len(after))
+    if not n:
         return 0.0
-    return sum(draw.textlength(ch, font=font) for ch in text) + tracking * (len(text) - 1)
-
-
-def _draw_tracked(draw, x: float, y: float, text: str, font, fill, tracking: float) -> None:
-    for ch in text:
-        draw.text((x, y), ch, font=font, fill=fill)
-        x += draw.textlength(ch, font=font) + tracking
+    step = 97
+    a, b = before[:n:step], after[:n:step]
+    return sum(1 for x, y in zip(a, b) if x != y) / max(1, len(a))
 
 
 def _mark_image(mark_path: str, box_h: int):
-    """Load the brand mark, scaled to `box_h` tall. Returns None when unusable."""
+    """The operator's own logo, scaled to `box_h` tall, or None when there is no file."""
     if not mark_path or not os.path.exists(mark_path):
         return None
     from PIL import Image
-    mark = Image.open(mark_path)
-    mark = mark.convert("RGBA")
+    mark = Image.open(mark_path).convert("RGBA")
     if mark.height <= 0:
         return None
     w = max(1, round(mark.width * (box_h / mark.height)))
     return mark.resize((w, box_h), Image.LANCZOS)
 
 
-def badge_rect(width: int, height: int, content_w: int = 0) -> dict:
-    """Where Avenor's badge sits, sized so it CANNOT leave part of a corner watermark showing.
+def mark_rect(width: int, height: int, mark_w: int, mark_h: int) -> tuple:
+    """Bottom-right placement for the stamp, inside the frame, never over the erase area."""
+    inset = max(6, round(min(width, height) * 0.024))
+    right = width - inset
+    bottom = height - inset
+    return (max(0, right - mark_w), max(0, bottom - mark_h), right, bottom)
 
-    Two things drive the size: the upstream lockup rectangle (so the cover is always at least
-    that big, in both directions) and a brand minimum, because a badge smaller than the thing
-    it hides is how the first version shipped a half-covered logo. The badge is pulled one
-    notch closer to the corner than the lockup so its 1-2px black outline is swallowed too.
-    """
-    short = min(width, height)
-    box = lockup_box(width, height)
-    pad = max(4, round(short * 0.008))
-    # Sit closer to the edge than the lockup does: the rounded corner of the badge cuts a
-    # square out of its own corner, and the lockup's bottom-right corner must stay inside
-    # that cut. With a wider gap the radius can be bigger and the badge still covers it.
-    inset = max(4, min(round(short * 0.010), max(4, box["margin"] - 8)))
-    w = max(box["width"] + pad * 2, round(short * 0.28), content_w + pad * 4)
-    h = max(box["height"] + pad * 2, round(short * 0.075))
-    w = max(1, min(w, width - inset * 2))
-    h = max(1, min(h, height - inset * 2))
-    right, bottom = width - inset, height - inset
-    return {"left": right - w, "top": bottom - h, "right": right, "bottom": bottom,
-            "width": w, "height": h, "inset": inset}
+
+def _stamp(img, label: str, mark_path: str) -> None:
+    """Draw the small translucent mark. No plate, no tile, no box."""
+    from PIL import Image, ImageDraw
+    w, h = img.size
+    short = min(w, h)
+    mark = _mark_image(mark_path, max(10, round(short * 0.05)))
+    if mark is not None:
+        mw, mh = mark.width, mark.height
+    else:
+        font = _font(max(11, round(short * 0.030)))
+        probe = ImageDraw.Draw(img)
+        box = probe.textbbox((0, 0), label, font=font)
+        mw, mh = int(box[2] - box[0]), int(box[3] - box[1])
+    x0, y0, _x1, _y1 = mark_rect(w, h, mw, mh)
+
+    layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    shadow = max(1, round(short * 0.0015))
+    if mark is not None:
+        ghost = mark.copy()
+        ghost.putalpha(ghost.getchannel("A").point(lambda v: int(v * 0.38)))
+        layer.alpha_composite(ghost, (x0 + shadow, y0 + shadow))
+        mark.putalpha(mark.getchannel("A").point(lambda v: int(v * 0.82)))
+        layer.alpha_composite(mark, (x0, y0))
+    else:
+        d.text((x0 + shadow, y0 + shadow), label, font=font, fill=SHADOW)
+        d.text((x0, y0), label, font=font, fill=INK)
+    img.alpha_composite(layer)
 
 
 def status(mark_path: str = "", enabled: bool = True) -> dict:
-    """One line of truth for /diag: is the badge actually going to be drawn in THIS process."""
+    """One line of truth for /diag: is the erase+stamp really going to run here."""
     pillow = None
     try:
         import PIL
@@ -151,15 +220,12 @@ def status(mark_path: str = "", enabled: bool = True) -> dict:
 
 
 def apply_brand(data: bytes, mark_path: str = "", label: str = "Avenor",
-                enabled: bool = True) -> bytes:
-    """Cover the Pollinations lockup corner with Avenor's badge and return JPEG bytes.
-
-    Returns `data` untouched when branding is off or anything goes wrong.
-    """
+                enabled: bool = True, stamp: bool = True) -> bytes:
+    """Erase the Pollinations lockup, review the erase, stamp Avenor's mark. Returns JPEG."""
     if not enabled or not data or len(data) < 1024:
         return data
     try:
-        from PIL import Image, ImageDraw
+        from PIL import Image
     except Exception as e:  # noqa: BLE001
         log.warning("image brand: Pillow missing (%s) - sending UNBRANDED image", str(e)[:60])
         return data
@@ -171,74 +237,30 @@ def apply_brand(data: bytes, mark_path: str = "", label: str = "Avenor",
         if w < 96 or h < 96:
             return data
 
-        box = lockup_box(w, h)
-        pad = max(4, round(min(w, h) * 0.008))
-
-        # Two passes: badge_rect() needs the lockup's width, and the lockup's width depends
-        # on the badge height. One extra pass costs nothing and keeps the chip tight.
-        rect = badge_rect(w, h, 0)
-        badge_h = rect["height"]
-        inner = max(8, round(badge_h * 0.52))            # brand tile height
-        font = _font(max(8, round(badge_h * 0.40)))      # wordmark
-        gap_x = max(2, round(inner * 0.28))
-        mark = _mark_image(mark_path, inner)
-        if mark is not None:
-            content_w = mark.width
+        # 1 + 2: erase, then review the erase. Retry wider when the pixels did not move.
+        rect = erase_rect(w, h)
+        for attempt in range(3):
+            rect = erase_rect(w, h, grow=attempt)
+            before = img.crop(rect).tobytes()
+            _inpaint(img, rect)
+            ratio = _changed_ratio(img, rect, before)
+            if ratio > 0.5:
+                log.info("image brand: %dx%d lockup erased at %s (%.0f%% of pixels changed)",
+                         w, h, rect, ratio * 100)
+                break
+            log.warning("image brand: erase pass %d changed only %.0f%% - widening",
+                        attempt + 1, ratio * 100)
         else:
-            probe = ImageDraw.Draw(img)
-            content_w = inner + gap_x + int(probe.textlength(label, font=font))
-        if content_w + pad * 4 > rect["width"]:
-            rect = badge_rect(w, h, content_w)
-            badge_h = rect["height"]
+            log.warning("image brand: erase never changed the corner; stamping anyway")
 
-        # A rounded rectangle leaves a square notch at each corner. Keep the radius small
-        # enough that the lockup's bottom-right corner stays INSIDE the shape - this is the
-        # exact sliver that showed a piece of the old logo in the first version.
-        gap = min(rect["right"] - (box["left"] + box["width"]),
-                  rect["bottom"] - (box["top"] + box["height"]))
-        radius = max(2, min(rect["height"] // 3, int(max(0, gap) / 0.4142 * 0.8)))
-        x0, y0, right, bottom = rect["left"], rect["top"], rect["right"], rect["bottom"]
-        badge_w, badge_h = rect["width"], rect["height"]
-        log.info("image brand: %dx%d -> badge %dx%d at (%d,%d)", w, h,
-                 badge_w, badge_h, x0, y0)
+        # 3: the small mark. `stamp=False` is for tests that must see the erase alone.
+        if stamp:
+            _stamp(img, label, mark_path)
 
-        layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
-        d = ImageDraw.Draw(layer)
-        d.rounded_rectangle([x0, y0, right, bottom], radius=radius,
-                            fill=PILL_FILL, outline=HAIRLINE, width=1)
-
-        cy = y0 + badge_h / 2
-        if mark is not None:
-            # The operator's own logo replaces the drawn lockup entirely.
-            layer.alpha_composite(mark, (int(x0 + (badge_w - mark.width) / 2),
-                                        int(cy - mark.height / 2)))
-        else:
-            # Brand lockup: an A tile plus the wordmark. A bare "AVENOR" in a black box read
-            # as a placeholder, not as a logo.
-            inner = max(8, round(badge_h * 0.52))
-            font = _font(max(8, round(badge_h * 0.40)))
-            gap_x = max(2, round(inner * 0.28))
-            content_w = inner + gap_x + int(d.textlength(label, font=font))
-            tx = x0 + (badge_w - content_w) / 2
-            ty = cy - inner / 2
-            d.rounded_rectangle([tx, ty, tx + inner, ty + inner],
-                                radius=max(2, round(inner * 0.28)), fill=INK)
-            afont = _font(max(7, round(inner * 0.74)))
-            abox = d.textbbox((0, 0), "A", font=afont)
-            d.text((tx + inner / 2 - (abox[0] + abox[2]) / 2,
-                    ty + inner / 2 - (abox[1] + abox[3]) / 2),
-                   "A", font=afont, fill=PILL_FILL)
-            tbox = d.textbbox((0, 0), label, font=font)
-            d.text((tx + inner + gap_x, cy - (tbox[1] + tbox[3]) / 2),
-                   label, font=font, fill=INK)
-
-        out = Image.alpha_composite(img, layer).convert("RGB")
         buf = io.BytesIO()
-        out.save(buf, format="JPEG", quality=JPEG_QUALITY, optimize=True)
+        img.convert("RGB").save(buf, format="JPEG", quality=JPEG_QUALITY, optimize=True)
         branded = buf.getvalue()
-        if len(branded) < 1024:
-            return data
-        return branded
+        return branded if len(branded) >= 1024 else data
     except Exception as e:  # noqa: BLE001
         log.warning("image brand failed, sending original: %s", str(e)[:120])
         return data

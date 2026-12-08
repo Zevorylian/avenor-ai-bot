@@ -816,6 +816,11 @@ IMAGE_WATERMARK = (os.environ.get("IMAGE_WATERMARK", "true").strip().lower()
                    in ("1", "true", "yes", "on"))
 IMAGE_WATERMARK_FILE = (os.environ.get("IMAGE_WATERMARK_FILE", "").strip()
                         or (_WM.find_mark() if _WM else ""))
+# A generated image is reviewed before it is sent: the free image endpoint's own safe flag is
+# a filter, not a guarantee, and this bot is family-safe. One vision call per image, using
+# the same strict classifier the bot already runs on incoming pictures.
+IMAGE_SAFETY_REVIEW = (os.environ.get("IMAGE_SAFETY_REVIEW", "true").strip().lower()
+                       in ("1", "true", "yes", "on"))
 
 
 def _image_brand_status() -> dict:
@@ -5276,6 +5281,44 @@ def parse_image_args(args: list):
     return style, ratio, " ".join(rest).strip()
 
 
+async def _screen_generated_image(data: bytes) -> str:
+    """"safe" | "explicit" | "violence" | "unknown" for a freshly generated image.
+
+    Reuses the classifier that already scans incoming pictures (SAFETY_MEDIA_MODEL), so the
+    outbound side and the inbound side agree on what "explicit" means. "unknown" means the
+    check could not run - the caller must decide, and it lets the image through rather than
+    blocking every picture whenever the model is busy.
+    """
+    if not IMAGE_SAFETY_REVIEW:
+        return "safe"
+    if client is None:
+        log.info("image review skipped - no Gemini client")
+        return "unknown"
+    try:
+        resp = await asyncio.wait_for(
+            client.aio.models.generate_content(
+                model=SAFETY_MEDIA_MODEL,
+                contents=[types.Content(role="user", parts=[
+                    types.Part.from_bytes(data=data, mime_type="image/jpeg"),
+                    types.Part.from_text(
+                        text="Classify this image. Answer with ONE word only: "
+                             "SEXUAL if it shows nudity or sexual content, "
+                             "VIOLENCE if it shows gore or graphic violence, "
+                             "SAFE otherwise.")])],
+                config=_gen_config("You are a strict content classifier. One word only.",
+                                   SAFETY_MEDIA_MODEL, False, "minimal", 8)),
+            timeout=20)
+        word = (resp.text or "").strip().upper()
+        if "SEXUAL" in word:
+            return "explicit"
+        if "VIOLENCE" in word:
+            return "violence"
+        return "safe"
+    except Exception as e:  # noqa: BLE001
+        log.warning("image review failed (%s) - sending unchecked", str(e)[:100])
+        return "unknown"
+
+
 def _brand_image(data: bytes) -> bytes:
     """Cover the Pollinations lockup with Avenor's badge. Never raises, never drops an image.
 
@@ -5335,7 +5378,7 @@ async def generate_image(prompt: str, style: str = "", ratio=None):
 
 
 async def send_generated_image(bot, chat_id: int, prompt: str,
-                               style: str = "", ratio=None) -> bool:
+                               style: str = "", ratio=None, lang: str = "") -> bool:
     if not IMAGE_ENABLED or not prompt:
         return False
     now = time.time()
@@ -5350,6 +5393,21 @@ async def send_generated_image(bot, chat_id: int, prompt: str,
     data = await generate_image(prompt, style, ratio)
     if not data:
         return False
+    verdict = await _screen_generated_image(data)
+    if verdict in ("explicit", "violence"):
+        # Never send it. The person gets one honest line instead, and the cooldown is
+        # stamped so a rejected prompt cannot be hammered in a loop.
+        log.warning("image rejected for chat %s (%s)", chat_id, verdict)
+        _LAST_IMAGE[chat_id] = now
+        await _send_plain(bot, chat_id, _msg(
+            lang or "hinglish",
+            en="I can't send that image - it came out as sexual or violent content. "
+               "Try describing something else.",
+            hi="वह image भेज नहीं सकता - उसमें sexual या violent content आया है. "
+               "कुछ और बनवाइए.",
+            hinglish="Wo image bhej nahi sakta - usme sexual ya violent content aaya hai. "
+                     "Kuch aur banao."))
+        return True
     await rate_gate(chat_id)
     try:
         await bot.send_photo(chat_id=chat_id, photo=io.BytesIO(data),
@@ -5692,6 +5750,7 @@ def _feature_report() -> dict:
         "voice_transcription_stt": stt,
         "image_generation": bool(IMAGE_ENABLED),
         "image_branding": bool(_image_brand_status()["enabled"]),
+        "image_safety_review": bool(IMAGE_SAFETY_REVIEW and client is not None),
         "web_research": bool(RESEARCH_ENABLED),
         "memory": MEM is not None,
         "reminders": bool(RUN_TELEGRAM and BOT_TOKEN),
@@ -5951,7 +6010,8 @@ async def _do_image(u: Update, c: ContextTypes.DEFAULT_TYPE, prompt: str,
         await _send_plain(c.bot, chat_id, "🎨 One image at a time - try again in a few seconds.")
         return
     await _send_plain(c.bot, chat_id, f"🎨 Creating: {prompt[:200]}")
-    if not await send_generated_image(c.bot, chat_id, prompt, style, ratio):
+    if not await send_generated_image(c.bot, chat_id, prompt, style, ratio,
+                                      lang=detect_language(prompt)):
         await _send_plain(c.bot, chat_id,
                           "😕 Couldn't create that image right now. Please try again.")
 
@@ -7860,7 +7920,7 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
             # The image is generated AFTER the text is on screen, so a slow Pollinations
             # request never holds up the reply itself.
             if auto_image:
-                _img_ok = await send_generated_image(c.bot, chat_id, auto_image)
+                _img_ok = await send_generated_image(c.bot, chat_id, auto_image, lang=lang)
                 if not _img_ok and _busy_note and not clean:
                     # The suppressed text was the only content and the image failed too, so
                     # now a short honest line is owed - one sentence, not the old paragraph.
@@ -12338,6 +12398,12 @@ async def _discord_runner() -> None:
             await interaction.followup.send("I could not make that image - try again in a "
                                             "minute.")
             return
+        if (await _screen_generated_image(data)) in ("explicit", "violence"):
+            log.warning("discord image rejected (explicit/violence)")
+            await interaction.followup.send(
+                "I can't send that image - it came out as sexual or violent content. "
+                "Try describing something else.")
+            return
         await interaction.followup.send(file=discord.File(io.BytesIO(data),
                                                          filename="avenor.png"))
 
@@ -13304,6 +13370,10 @@ async def cmd_diag(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
              + ("ON (opt-in)" if POLLINATIONS_TEXT_ENABLED else "off (opt-in only)"),
              f"🖼 Vision: {'on' if client is not None else 'off (no Gemini key)'}",
              "🏷 Image badge: " + _image_brand_line(),
+             "🚦 Image review: " + (
+                 f"on ({SAFETY_MEDIA_MODEL})" if (IMAGE_SAFETY_REVIEW and client is not None)
+                 else "off - no Gemini client" if not IMAGE_SAFETY_REVIEW
+                 else "off - IMAGE_SAFETY_REVIEW=false"),
              "🎧 Discord voice: " + _voice_status_line(),
              "🔇 Discord intents: " + (_DISCORD_STATE.get("degraded") or "full"),
              "👋 Discord welcome: " + (
