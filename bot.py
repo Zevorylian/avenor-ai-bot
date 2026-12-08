@@ -7752,17 +7752,19 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
                               "कुछ और पूछिए - मदद करता हूँ.",
                            hinglish="Ye meri internal baat hai, iske baare me main nahi "
                                     "bata sakta. Aur kuch poochho - madad karta hoon.")
+            _busy_note = False
             if (ans or "").strip() == BUSY_MSG:
                 _lesson("model_busy", text, chat_id)
-                clean = (await _live_fallback(text, chat_id, pre_research, lang) or
-                         _msg(lang,
+                _fallback_line = _msg(lang,
                               en="No answer right now - the model is busy. Try again in a "
                                  "minute.",
                               hi="अभी जवाब नहीं बन पाया (model busy है और live sources से भी "
                                  "कुछ नहीं मिला). थोड़ी देर बाद दोबारा भेजिए.",
                               hinglish="Abhi jawab nahi ban paya (model busy hai, aur live "
                                        "sources se bhi kuch nahi mila). Thodi der baad "
-                                       "dobara bhejo."))
+                                       "dobara bhejo.")
+                clean = await _live_fallback(text, chat_id, pre_research, lang) or _fallback_line
+                _busy_note = (clean == _fallback_line)
             else:
                 clean = clean_reply(ans)
             if not clean:
@@ -7789,14 +7791,15 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
                 if not clean:
                     # The model returned nothing twice - answer from the live sources rather
                     # than a useless "technical error".
-                    clean = (await _live_fallback(text, chat_id, pre_research, lang) or
-                             _msg(lang,
+                    _fallback_line = _msg(lang,
                                   en="No answer right now - the model is busy. Try again "
                                      "in a minute.",
                                   hi="अभी जवाब नहीं बन पाया (model busy है). "
                                      "थोड़ी देर बाद दोबारा भेजिए.",
                                   hinglish="Abhi jawab nahi ban paya (model busy hai). "
-                                           "Thodi der baad dobara bhejo."))
+                                           "Thodi der baad dobara bhejo.")
+                    clean = await _live_fallback(text, chat_id, pre_research, lang) or _fallback_line
+                    _busy_note = (clean == _fallback_line)
             # ---- NATURAL-LANGUAGE FILE FALLBACK
             # --------------------------------- The model did not emit [file:],
             # but the person clearly asked for a file in plain words (no
@@ -7839,6 +7842,12 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
                 except Exception as e:
                     log.warning("Image send failed (%s): %s", url[:60], e)
 
+            if auto_image and _busy_note:
+                # "Model busy, try again" followed by a finished image reads as broken, and
+                # that is exactly what happened: the text model was rate-limited but the
+                # image came through. The image is the answer, so say nothing.
+                log.info("busy line suppressed for chat %s - the image is the answer", chat_id)
+                clean = ""
             rp = _quote_reply_parameters(msg, ans)   # quote a part of their message, if any
             _voice_only = bool(want_voice and not VOICE_ALSO_TEXT and client is not None)
             for chunk in ([] if _voice_only else split_text(clean)):
@@ -7851,7 +7860,15 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
             # The image is generated AFTER the text is on screen, so a slow Pollinations
             # request never holds up the reply itself.
             if auto_image:
-                await send_generated_image(c.bot, chat_id, auto_image)
+                _img_ok = await send_generated_image(c.bot, chat_id, auto_image)
+                if not _img_ok and _busy_note and not clean:
+                    # The suppressed text was the only content and the image failed too, so
+                    # now a short honest line is owed - one sentence, not the old paragraph.
+                    await _send_plain(c.bot, chat_id, _msg(
+                        lang,
+                        en="Couldn't make that image right now. Try again in a minute.",
+                        hi="अभी image नहीं बन पाई. थोड़ी देर बाद दोबारा भेजिए.",
+                        hinglish="Abhi image nahi ban payi. Thodi der baad dobara bhejo."))
 
             if client is not None and want_voice and not speakable(clean):
                 # The reply was pure scaffolding ("ye raha ... draft") with nothing in it.
@@ -8867,7 +8884,7 @@ async def _bot_api(method: str, payload: dict, timeout: float = 10.0) -> dict:
 
 # Four stage names, one word each. "Kaam chal raha hai" told the person nothing: it was the
 # same bubble for a lookup, a link read and a file build. These say which one is happening.
-PROGRESS_STAGES = ("Thinking", "Searching", "Reading", "Writing")
+PROGRESS_STAGES = ("Thinking", "Searching", "Reading", "Writing", "Drawing")
 # What the bubble SAYS for each stage. No trailing ellipsis on purpose: Telegram draws its own
 # animated dots next to the text, so "Thinking…" + the client's dots read as SIX dots. One set
 # of dots, from the client, and the word says what is happening.
@@ -8876,6 +8893,7 @@ PROGRESS_WORDS = {
     "Searching": "Searching the web",
     "Reading": "Reading the link",
     "Writing": "Writing the file",
+    "Drawing": "Drawing",
 }
 # true = send an EMPTY draft text for the Thinking stage and let Telegram draw its own
 # "Thinking..." placeholder. Measured on a real client, that placeholder showed the dots but
@@ -8898,7 +8916,9 @@ def _progress_stage(text: str) -> str:
     t = text or ""
     # NOT _book_query(): that returns the leftover words, so it is truthy for any sentence
     # with two real words in it - "hello" would have counted as a book request.
-    if _file_requested(t) or _image_requested(t) or _book_wanted(t):
+    if _image_requested(t):
+        return "Drawing"          # an image is not a file build - say what is happening
+    if _file_requested(t) or _book_wanted(t):
         return "Writing"
     if _URL_MSG_RE.search(t):
         return "Reading"

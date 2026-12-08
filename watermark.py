@@ -150,7 +150,7 @@ def status(mark_path: str = "", enabled: bool = True) -> dict:
                        ("IMAGE_WATERMARK=false" if not enabled else "Pillow is not installed"))}
 
 
-def apply_brand(data: bytes, mark_path: str = "", label: str = "AVENOR",
+def apply_brand(data: bytes, mark_path: str = "", label: str = "Avenor",
                 enabled: bool = True) -> bytes:
     """Cover the Pollinations lockup corner with Avenor's badge and return JPEG bytes.
 
@@ -172,15 +172,25 @@ def apply_brand(data: bytes, mark_path: str = "", label: str = "AVENOR",
             return data
 
         box = lockup_box(w, h)
-        mark = _mark_image(mark_path, max(8, round(min(w, h) * 0.042)))
+        pad = max(4, round(min(w, h) * 0.008))
+
+        # Two passes: badge_rect() needs the lockup's width, and the lockup's width depends
+        # on the badge height. One extra pass costs nothing and keeps the chip tight.
+        rect = badge_rect(w, h, 0)
+        badge_h = rect["height"]
+        inner = max(8, round(badge_h * 0.52))            # brand tile height
+        font = _font(max(8, round(badge_h * 0.40)))      # wordmark
+        gap_x = max(2, round(inner * 0.28))
+        mark = _mark_image(mark_path, inner)
         if mark is not None:
             content_w = mark.width
         else:
-            probe_font = _font(max(8, round(min(w, h) * 0.033)))
-            content_w = int(_tracked_width(ImageDraw.Draw(img), label, probe_font,
-                                           max(1.0, min(w, h) * 0.0045)))
+            probe = ImageDraw.Draw(img)
+            content_w = inner + gap_x + int(probe.textlength(label, font=font))
+        if content_w + pad * 4 > rect["width"]:
+            rect = badge_rect(w, h, content_w)
+            badge_h = rect["height"]
 
-        rect = badge_rect(w, h, content_w)
         # A rounded rectangle leaves a square notch at each corner. Keep the radius small
         # enough that the lockup's bottom-right corner stays INSIDE the shape - this is the
         # exact sliver that showed a piece of the old logo in the first version.
@@ -192,12 +202,6 @@ def apply_brand(data: bytes, mark_path: str = "", label: str = "AVENOR",
         log.info("image brand: %dx%d -> badge %dx%d at (%d,%d)", w, h,
                  badge_w, badge_h, x0, y0)
 
-        if mark is not None:
-            mark = _mark_image(mark_path, max(8, round(badge_h * 0.52))) or mark
-        else:
-            font = _font(max(8, round(badge_h * 0.40)))
-            tracking = max(1.0, badge_h * 0.055)
-
         layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
         d = ImageDraw.Draw(layer)
         d.rounded_rectangle([x0, y0, right, bottom], radius=radius,
@@ -205,13 +209,28 @@ def apply_brand(data: bytes, mark_path: str = "", label: str = "AVENOR",
 
         cy = y0 + badge_h / 2
         if mark is not None:
+            # The operator's own logo replaces the drawn lockup entirely.
             layer.alpha_composite(mark, (int(x0 + (badge_w - mark.width) / 2),
                                         int(cy - mark.height / 2)))
         else:
-            bbox = d.textbbox((0, 0), label, font=font)
-            ty = cy - (bbox[1] + bbox[3]) / 2
+            # Brand lockup: an A tile plus the wordmark. A bare "AVENOR" in a black box read
+            # as a placeholder, not as a logo.
+            inner = max(8, round(badge_h * 0.52))
+            font = _font(max(8, round(badge_h * 0.40)))
+            gap_x = max(2, round(inner * 0.28))
+            content_w = inner + gap_x + int(d.textlength(label, font=font))
             tx = x0 + (badge_w - content_w) / 2
-            _draw_tracked(d, tx, ty, label, font, INK, tracking)
+            ty = cy - inner / 2
+            d.rounded_rectangle([tx, ty, tx + inner, ty + inner],
+                                radius=max(2, round(inner * 0.28)), fill=INK)
+            afont = _font(max(7, round(inner * 0.74)))
+            abox = d.textbbox((0, 0), "A", font=afont)
+            d.text((tx + inner / 2 - (abox[0] + abox[2]) / 2,
+                    ty + inner / 2 - (abox[1] + abox[3]) / 2),
+                   "A", font=afont, fill=PILL_FILL)
+            tbox = d.textbbox((0, 0), label, font=font)
+            d.text((tx + inner + gap_x, cy - (tbox[1] + tbox[3]) / 2),
+                   label, font=font, fill=INK)
 
         out = Image.alpha_composite(img, layer).convert("RGB")
         buf = io.BytesIO()
