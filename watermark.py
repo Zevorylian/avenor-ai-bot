@@ -177,7 +177,7 @@ def _mark_image(mark_path: str, box_h: int):
 # is why it looked like a sticker in the corner instead of a watermark.
 MARK_SIZE_RATIO = 0.047
 MARK_INSET_RATIO = 0.094
-MARK_OPACITY = 0.62
+MARK_OPACITY = 0.72
 
 
 def mark_rect(width: int, height: int, mark_w: int, mark_h: int) -> tuple:
@@ -219,18 +219,13 @@ def _is_monochrome(mark, tol: int = 26) -> bool:
 
 
 def _stamp(img, label: str, mark_path: str) -> None:
-    """Draw the small mark: the icon in its own colours, on a transparent background.
+    """Draw the icon: its own colours, transparent, with a soft shadow - no plate, no ring.
 
-    Two things changed after the owner's feedback and the measured Gemini geometry:
-
-    * the icon keeps the colours it was drawn in (dark body, white eyes) - it is NOT
-      re-inked, because that turned a mascot into a black or white blob;
-    * it is small and set well inside the corner, like Gemini's 48px mark with its 96px
-      margin, instead of a 7% sticker 24px from the edge.
-
-    Because a dark body disappears on a dark photo, a soft outline in the opposite tone is
-    drawn BEHIND the icon. That keeps the background transparent while making the shape
-    readable on light and dark artwork alike.
+    Two earlier attempts were wrong in the same way: they added a hard edge the artwork did
+    not have. A grown outline read as a cut-out sticker ("cutting jaise"), and re-inking the
+    mascot replaced the owner's colours. This version keeps the icon exactly as drawn and
+    only puts a soft, low-opacity shadow behind it, which is what makes it sit IN the picture
+    instead of on top of it.
     """
     from PIL import Image, ImageDraw, ImageFilter
     w, h = img.size
@@ -238,7 +233,11 @@ def _stamp(img, label: str, mark_path: str) -> None:
     size = max(12, round(short * MARK_SIZE_RATIO))
     mark = _mark_image(mark_path, size)
     if mark is not None:
-        mw, mh = mark.width, mark.height
+        # One extra smoothing pass after the downscale: a 48px icon resized straight from
+        # 1024 can keep hard pixel steps on the curves, which is the other half of the
+        # "cutting" look.
+        mark = mark.filter(ImageFilter.GaussianBlur(max(0.4, size * 0.012)))
+        mw, mh = mark.size
     else:
         font = _font(max(10, round(short * 0.026)))
         probe = ImageDraw.Draw(img)
@@ -247,29 +246,27 @@ def _stamp(img, label: str, mark_path: str) -> None:
     x0, y0, _x1, _y1 = mark_rect(w, h, mw, mh)
 
     light_bg = _local_luminance(img, (x0, y0, x0 + mw, y0 + mh)) > 150
-    halo = (255, 255, 255) if not light_bg else (10, 10, 12)
+    shadow_ink = (255, 255, 255) if not light_bg else (0, 0, 0)
     ink = (10, 10, 12) if not light_bg else (255, 255, 255)
 
     layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
     if mark is not None:
-        alpha = mark.getchannel("A")
-        # Outline: the silhouette grown by a couple of pixels, in the opposite tone.
-        grow = max(1, round(size * 0.035))
-        try:
-            grown = alpha.filter(ImageFilter.MaxFilter(grow * 2 + 1))
-        except Exception:  # noqa: BLE001
-            grown = alpha
-        grown = grown.filter(ImageFilter.GaussianBlur(grow * 0.45))
-        outline = Image.new("RGBA", mark.size, halo + (0,))
-        outline.putalpha(grown.point(lambda v: int(v * 0.85)))
-        layer.alpha_composite(outline, (x0, y0))
+        # Soft drop shadow: no ring, no plate. Blurred wide enough that it reads as depth,
+        # which is the "glass" quality rather than a sticker outline.
+        pad = max(2, round(size * 0.22))
+        big = Image.new("RGBA", (mw + pad * 2, mh + pad * 2), (0, 0, 0, 0))
+        big.paste(mark, (pad, pad), mark)
+        sh = Image.new("RGBA", big.size, shadow_ink + (0,))
+        sh.putalpha(big.getchannel("A").point(lambda v: int(v * 0.42)))
+        sh = sh.filter(ImageFilter.GaussianBlur(max(1.0, size * 0.10)))
+        layer.alpha_composite(sh, (x0 - pad, y0 - pad + max(1, round(size * 0.02))))
         body = mark.copy()
-        body.putalpha(alpha.point(lambda v: int(v * MARK_OPACITY * 100 / 100)))
+        body.putalpha(mark.getchannel("A").point(lambda v: int(v * MARK_OPACITY)))
         layer.alpha_composite(body, (x0, y0))
     else:
         d = ImageDraw.Draw(layer)
         sh = max(1, round(short * 0.0012))
-        d.text((x0 + sh, y0 + sh), label, font=font, fill=halo + (120,))
+        d.text((x0 + sh, y0 + sh), label, font=font, fill=shadow_ink + (110,))
         d.text((x0, y0), label, font=font, fill=ink + (int(255 * MARK_OPACITY),))
     img.alpha_composite(layer)
 

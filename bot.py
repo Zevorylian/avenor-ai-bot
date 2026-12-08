@@ -826,7 +826,7 @@ IMAGE_TURN_BUDGET = float(os.environ.get("IMAGE_TURN_BUDGET", "240") or "240")
 # Bumped with every change to the image pipeline. /imagetest and the owner-visible failure
 # line print it, so "is my fix actually deployed?" is answered by the bot itself instead of
 # by guessing from a chat screenshot.
-IMAGE_PIPELINE_VERSION = "2026-12-08l"
+IMAGE_PIPELINE_VERSION = "2026-12-08m"
 IMAGE_API_LEGACY = "https://image.pollinations.ai"
 IMAGE_API_GEN = (os.environ.get("POLLINATIONS_IMAGE_BASE", "")
                  .strip().rstrip("/") or "https://gen.pollinations.ai")
