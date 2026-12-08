@@ -142,21 +142,22 @@ def _inpaint(img, rect) -> None:
     img.paste(patch, (left, top), mask)
 
 
-def _white_ratio(img, rect) -> float:
-    """Fraction of near-white pixels in `rect` - how much lockup is still readable there.
+def _region_std(img, rect) -> float:
+    """How much the pixels in `rect` vary - a lockup is a high-contrast stamp.
 
-    The first review compared bytes and called a flat image "unchanged" (an interpolated
-    fill on a flat wash legitimately looks identical), which fired three false alarms and a
-    pointless widening. What actually matters is whether bright glyph pixels survived.
+    The first version counted near-white pixels, which on a bright photo is most of the
+    frame: it reported "100% bright pixels left" on an erase that had worked perfectly.
+    Local contrast is the honest signal - a black plate with white type has a big standard
+    deviation, and a filled corner does not.
     """
     try:
-        crop = img.crop(rect).convert("L")
-        data = crop.tobytes()
+        data = img.crop(rect).convert("L").tobytes()
     except Exception:  # noqa: BLE001
         return 0.0
     if not data:
         return 0.0
-    return sum(1 for v in data if v >= 232) / len(data)
+    mean = sum(data) / len(data)
+    return (sum((v - mean) ** 2 for v in data) / len(data)) ** 0.5
 
 
 def _mark_image(mark_path: str, box_h: int):
@@ -179,12 +180,49 @@ def mark_rect(width: int, height: int, mark_w: int, mark_h: int) -> tuple:
     return (max(0, right - mark_w), max(0, bottom - mark_h), right, bottom)
 
 
+def _local_luminance(img, rect) -> float:
+    """How bright the artwork is where the mark will sit (0-255)."""
+    from PIL import ImageStat
+    try:
+        return ImageStat.Stat(img.crop(rect).convert("L")).mean[0]
+    except Exception:  # noqa: BLE001
+        return 128.0
+
+
+def _is_monochrome(mark, tol: int = 26) -> bool:
+    """True when the logo has no colour of its own, so it can be re-inked safely.
+
+    A coloured logo must never be tinted - the operator's brand colours are not ours to
+    change. A single-colour silhouette (which is what the bundled mascot is) can be drawn
+    in whichever ink the background needs.
+    """
+    try:
+        px = mark.convert("RGBA")
+        small = px.resize((32, 32))
+        data = [p for p in small.getdata() if p[3] > 40]
+        if not data:
+            return False
+        for r, g, b, _a in data:
+            if max(r, g, b) - min(r, g, b) > tol:
+                return False
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _stamp(img, label: str, mark_path: str) -> None:
-    """Draw the small translucent mark. No plate, no tile, no box."""
-    from PIL import Image, ImageDraw
+    """Draw the small translucent mark: icon only, re-inked to suit the artwork.
+
+    Gemini's watermark is legible on a bright sky and on a dark photo because the ink is
+    chosen for the pixels underneath, not fixed. That is what this does: sample the corner,
+    then draw the silhouette in the opposite tone with a soft halo of the other tone, so a
+    single-colour icon survives both light and dark art.
+    """
+    from PIL import Image, ImageDraw, ImageFilter
     w, h = img.size
     short = min(w, h)
-    mark = _mark_image(mark_path, max(10, round(short * 0.05)))
+    size = max(14, round(short * 0.07))          # icon only, no wordmark
+    mark = _mark_image(mark_path, size)
     if mark is not None:
         mw, mh = mark.width, mark.height
     else:
@@ -194,18 +232,31 @@ def _stamp(img, label: str, mark_path: str) -> None:
         mw, mh = int(box[2] - box[0]), int(box[3] - box[1])
     x0, y0, _x1, _y1 = mark_rect(w, h, mw, mh)
 
+    light_bg = _local_luminance(img, (x0, y0, x0 + mw, y0 + mh)) > 140
+    ink = (12, 12, 16) if light_bg else (255, 255, 255)
+    halo = (255, 255, 255) if light_bg else (0, 0, 0)
+
     layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
-    d = ImageDraw.Draw(layer)
-    shadow = max(1, round(short * 0.0015))
     if mark is not None:
-        ghost = mark.copy()
-        ghost.putalpha(ghost.getchannel("A").point(lambda v: int(v * 0.38)))
-        layer.alpha_composite(ghost, (x0 + shadow, y0 + shadow))
-        mark.putalpha(mark.getchannel("A").point(lambda v: int(v * 0.82)))
+        if _is_monochrome(mark):
+            solid = Image.new("RGBA", mark.size, ink + (255,))
+            solid.putalpha(mark.getchannel("A"))
+            mark = solid
+        # A blurred halo of the opposite tone, so the icon separates from a background of
+        # the same brightness instead of dissolving into it.
+        glow = Image.new("RGBA", mark.size, halo + (0,))
+        glow.putalpha(mark.getchannel("A").point(lambda v: int(v * 0.55)))
+        glow = glow.filter(ImageFilter.GaussianBlur(max(1, size * 0.06)))
+        layer.alpha_composite(glow, (x0, y0))
+        alpha = mark.getchannel("A").point(lambda v: int(v * 0.90))
+        mark.putalpha(alpha)
         layer.alpha_composite(mark, (x0, y0))
     else:
-        d.text((x0 + shadow, y0 + shadow), label, font=font, fill=SHADOW)
-        d.text((x0, y0), label, font=font, fill=INK)
+        d = ImageDraw.Draw(layer)
+        sh = max(1, round(short * 0.0015))
+        d.text((x0 + sh, y0 + sh), label, font=font,
+               fill=halo + (110,))
+        d.text((x0, y0), label, font=font, fill=ink + (200,))
     img.alpha_composite(layer)
 
 
@@ -246,15 +297,15 @@ def apply_brand(data: bytes, mark_path: str = "", label: str = "Avenor",
         # 1 + 2: erase, then review the erase. Retry wider when the pixels did not move.
         for attempt in range(3):
             rect = erase_rect(w, h, grow=attempt)
-            before = _white_ratio(img, rect)
+            before = _region_std(img, rect)
             _inpaint(img, rect)
-            after = _white_ratio(img, rect)
-            if after <= max(0.004, before * 0.15):
-                log.info("image brand: %dx%d lockup erased at %s (bright pixels %.1f%% -> "
-                         "%.1f%%)", w, h, rect, before * 100, after * 100)
+            after = _region_std(img, rect)
+            if after <= max(4.0, before * 0.75):
+                log.info("image brand: %dx%d lockup erased at %s (contrast %.0f -> %.0f)",
+                         w, h, rect, before, after)
                 break
-            log.warning("image brand: erase pass %d left %.1f%% bright pixels - widening",
-                        attempt + 1, after * 100)
+            log.warning("image brand: erase pass %d left contrast %.0f (was %.0f) - widening",
+                        attempt + 1, after, before)
         else:
             log.warning("image brand: erase never cleared the corner; stamping anyway")
 
