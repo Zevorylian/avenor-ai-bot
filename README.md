@@ -7,11 +7,11 @@
 </p>
 
 <p align="center">
-  <a href="https://t.me/AvenorAIBot"><img src="https://img.shields.io/badge/Telegram-%40AvenorAIBot-26A5E4?logo=telegram&amp;logoColor=white" alt="Telegram bot"></a>
-  <img src="https://img.shields.io/badge/license-MIT-3DA639" alt="MIT licence">
-  <img src="https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&amp;logoColor=white" alt="Python 3.11+">
-  <a href="https://github.com/Zevorylian/avenor-ai-bot/commits/main"><img src="https://img.shields.io/github/last-commit/Zevorylian/avenor-ai-bot?color=blue" alt="Last commit"></a>
-  <img src="https://img.shields.io/badge/storage-one%20JSON%20file-8B5CF6" alt="One JSON file, no database">
+  <a href="https://t.me/AvenorAIBot"><img alt="Telegram bot" src="https://img.shields.io/badge/Telegram-%40AvenorAIBot-2A2C31?style=flat-square&amp;labelColor=0C0D0F&amp;logo=telegram&amp;logoColor=E9A23B"></a>
+  <img alt="MIT licence" src="https://img.shields.io/badge/licence-MIT-2A2C31?style=flat-square&amp;labelColor=0C0D0F">
+  <img alt="Python 3.11+" src="https://img.shields.io/badge/python-3.11%2B-2A2C31?style=flat-square&amp;labelColor=0C0D0F">
+  <a href="https://github.com/Zevorylian/avenor-ai-bot/commits/main"><img alt="last commit" src="https://img.shields.io/github/last-commit/Zevorylian/avenor-ai-bot?style=flat-square&amp;labelColor=0C0D0F&amp;color=2A2C31"></a>
+  <img alt="one JSON store, no database" src="https://img.shields.io/badge/storage-one%20JSON%20store-2A2C31?style=flat-square&amp;labelColor=0C0D0F">
 </p>
 
 - **Bot:** [@AvenorAIBot](https://t.me/AvenorAIBot)
