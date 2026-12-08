@@ -819,6 +819,10 @@ IMAGE_GEN_TIMEOUT = int(os.environ.get("IMAGE_GEN_TIMEOUT", "100") or "100")
 #   * gen.pollinations.ai  - token based, no IP tie-in, no 768px cap.
 # That is why a keyed deployment must use the second one, and why the keyless route needs
 # its documented limits (768x768, one model) instead of our 1024 + three models.
+# Bumped with every change to the image pipeline. /imagetest and the owner-visible failure
+# line print it, so "is my fix actually deployed?" is answered by the bot itself instead of
+# by guessing from a chat screenshot.
+IMAGE_PIPELINE_VERSION = "2026-12-08e"
 IMAGE_API_LEGACY = "https://image.pollinations.ai"
 IMAGE_API_GEN = (os.environ.get("POLLINATIONS_IMAGE_BASE", "")
                  .strip().rstrip("/") or "https://gen.pollinations.ai")
@@ -859,9 +863,10 @@ def _owner_reason(u) -> str:
     except Exception:  # noqa: BLE001
         return ""
     err = _LAST_IMAGE_ERR.get(0)
+    build = f"{build_line()} / image pipeline {IMAGE_PIPELINE_VERSION}"
     if not err:
-        return ""
-    return f"\n\n{err.get('route', '')}: {str(err.get('reason', ''))[:180]}"
+        return f"\n\n{build}"
+    return f"\n\n{build}\n{err.get('route', '')}: {str(err.get('reason', ''))[:180]}"
 
 
 def _image_route_line() -> str:
@@ -5496,7 +5501,7 @@ async def generate_image(prompt: str, style: str = "", ratio=None):
         width = min(width, IMAGE_FREE_MAX_SIDE)
         height = min(height, IMAGE_FREE_MAX_SIDE)
     models = list(IMAGE_MODELS)
-    log.info("image gen route=%s size=%dx%d models=%s",
+    log.info("image gen [%s] route=%s size=%dx%d models=%s", build_line(),
              "gen(token)" if keyed else "legacy(ip)", width, height, models or ["default"])
     deadline = time.monotonic() + IMAGE_GEN_TIMEOUT
     _err = ""
@@ -7306,6 +7311,14 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
             # any later suppression could run, the "model busy" line, and a 5-20s wait
             # before the picture even started. The picture is the answer, so it is made
             # here and the turn ends - no text call, no draft, no caption beyond the image.
+            if (text and not media and not IMAGE_ENABLED and _image_requested(text)
+                    and is_owner(u.effective_user)):
+                # Silent fall-through here is what made "no call, generic text" possible:
+                # the request was answered as ordinary chat and no image was attempted.
+                await _send_plain(c.bot, chat_id,
+                                  "⚠️ Image creation is OFF in this deployment "
+                                  "(IMAGE_ENABLED is false).\n" + build_line())
+                return
             _img_prompt = _image_turn_prompt(chat_id, text, media)
             if _img_prompt:
                 _IMAGE_ASK.pop(chat_id, None)
@@ -13687,7 +13700,8 @@ async def cmd_imagetest(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
     # The test must really run: clear both gates so a cooldown cannot fake a result.
     _LAST_IMAGE.pop(chat_id, None)
     refund_action(chat_id, "image")
-    lines = [build_line(), f"enabled: {IMAGE_ENABLED}",
+    lines = [build_line(), f"image pipeline: {IMAGE_PIPELINE_VERSION}",
+             f"enabled: {IMAGE_ENABLED}",
              "route: " + ("gen.pollinations.ai (token)" if POLLINATIONS_API_KEY
                           else f"image.pollinations.ai (keyless, {IMAGE_FREE_MAX_SIDE}px)"),
              f"model chain: {', '.join(IMAGE_MODELS) if POLLINATIONS_API_KEY else '(single)'}"]
