@@ -809,7 +809,7 @@ IMAGE_STYLE = os.environ.get("IMAGE_STYLE", "false").strip().lower() in ("1", "t
 # Pollinations free tier allows ONE image per IP every ~45s. A 15s cooldown meant the
 # second request in that window always failed with 402, so the bot reported "image
 # nahi ban payi" for a limit it could have simply waited out.
-IMAGE_COOLDOWN = int(os.environ.get("IMAGE_COOLDOWN", "45") or "45")
+IMAGE_COOLDOWN = int(os.environ.get("IMAGE_COOLDOWN", "15") or "15")
 # Hard ceiling for one generation attempt across all models, so a turn can never hang.
 IMAGE_GEN_TIMEOUT = int(os.environ.get("IMAGE_GEN_TIMEOUT", "100") or "100")
 # Two hosts, two different products (pollinations/pollinations#11603, maintainer answer):
@@ -3963,7 +3963,7 @@ ACTION_LIMITS = {
                int(os.environ.get("FILE_DAILY_CAP", "40") or "40")),
     "voice":  (float(os.environ.get("VOICE_COOLDOWN", "45") or "45"),
                int(os.environ.get("VOICE_DAILY_CAP", "40") or "40")),
-    "image":  (float(os.environ.get("IMAGE_COOLDOWN_ACTION", "60") or "60"),
+    "image":  (float(os.environ.get("IMAGE_COOLDOWN_ACTION", "10") or "10"),
                int(os.environ.get("IMAGE_DAILY_CAP", "15") or "15")),
     "search": (float(os.environ.get("SEARCH_COOLDOWN", "10") or "10"),
                int(os.environ.get("SEARCH_DAILY_CAP", "60") or "60")),
@@ -4017,6 +4017,22 @@ def action_allowed(chat_id: int, kind: str, query: str = "") -> bool:
     _ACTION_LAST[cool_key] = now
     _ACTION_TURN[key] = _turn_id(chat_id)
     return True
+
+
+def refund_action(chat_id: int, kind: str) -> None:
+    """Give back a budget slot when the action then FAILED.
+
+    action_allowed() charges on grant, before anything has happened. A generation that
+    fails therefore used to block every retry for the cooldown - with a message and NO
+    call at all, which reads exactly like "the bot is ignoring me".
+    """
+    key = (chat_id, kind)
+    _ACTION_LAST.pop(key, None)
+    _ACTION_TURN.pop(key, None)
+    day = now_local().strftime("%Y-%m-%d")
+    d, n = _ACTION_DAY.get(key, (day, 0))
+    if d == day and n > 0:
+        _ACTION_DAY[key] = (d, n - 1)
 
 
 def action_block_reason(chat_id: int, kind: str, query: str = "") -> str:
@@ -5556,6 +5572,8 @@ def _note_image_error(reason: str, route: str = "") -> None:
 async def send_generated_image(bot, chat_id: int, prompt: str,
                                style: str = "", ratio=None, lang: str = "") -> bool:
     if not IMAGE_ENABLED or not prompt:
+        log.info("image not attempted for chat %s (enabled=%s, prompt=%r)",
+                 chat_id, IMAGE_ENABLED, (prompt or "")[:40])
         return False
     now = time.time()
     if now - _LAST_IMAGE.get(chat_id, 0) < IMAGE_COOLDOWN:
@@ -5596,6 +5614,7 @@ async def _finish_generated_image(bot, chat_id: int, prompt: str, style, ratio, 
     if not data:
         log.warning("image generation produced nothing for chat %s (prompt=%r)",
                     chat_id, prompt[:80])
+        refund_action(chat_id, "image")     # a failure must not block the next try
         return False
     verdict = await _screen_generated_image(data)
     if verdict in ("explicit", "violence"):
@@ -5633,6 +5652,7 @@ async def _finish_generated_image(bot, chat_id: int, prompt: str, style, ratio, 
         return True
     except Exception as e:  # noqa: BLE001
         log.warning("send_document failed for chat %s: %s", chat_id, str(e)[:140])
+        refund_action(chat_id, "image")
         return False
 
 
@@ -7264,6 +7284,11 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
                     and not _file_requested(text) and not _voice_requested(text)
                     and len(text) <= 160):
                 _why = action_block_reason(chat_id, "image")
+                if _why == "cooldown":
+                    # Only a SUCCESSFUL image sets _LAST_IMAGE, so a short action cooldown
+                    # must never stop a retry - that is what made "the call never happened".
+                    log.info("image action cooldown ignored for chat %s - retrying", chat_id)
+                    _why = ""
                 if not _why and time.time() - _LAST_IMAGE.get(chat_id, 0) < IMAGE_COOLDOWN:
                     _why = "cooldown"
                 if _why:
@@ -7996,15 +8021,19 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
                     image_skip = action_block_reason(chat_id, "image") or "cap"
             elif text and _image_requested(text):
                 # No [image:] tag, but they asked for a picture in plain words (no command).
-                if action_allowed(chat_id, "image"):
+                _why = action_block_reason(chat_id, "image")
+                if _why == "cooldown":
+                    log.info("image action cooldown ignored for chat %s - retrying", chat_id)
+                    _why = ""
+                if not _why:
+                    action_allowed(chat_id, "image")
                     auto_image = text.strip()[:200]
                     log.info("auto-image from a plain-word request for chat %s", chat_id)
                 else:
                     # The old code silently did nothing here: the person asked for a
                     # picture, got a chatty line and no picture, and was never told why.
-                    image_skip = action_block_reason(chat_id, "image") or "cap"
-                    log.info("image wanted but blocked for chat %s (%s)", chat_id,
-                             image_skip)
+                    image_skip = _why
+                    log.info("image wanted but blocked for chat %s (%s)", chat_id, _why)
 
             rem = _REMEMBER_TAG_RE.search(ans)
             if rem:
@@ -13623,9 +13652,13 @@ async def cmd_imagetest(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
     reports its own result - route, HTTP outcome, bytes, decode, brand, review, upload -
     so the failure is named instead of guessed.
     """
-    if not is_owner(u.effective_user):
-        return
     chat_id = u.effective_chat.id
+    if not is_owner(u.effective_user):
+        await _send_plain(c.bot, chat_id, "This command is for the bot owner only.")
+        return
+    # The test must really run: clear both gates so a cooldown cannot fake a result.
+    _LAST_IMAGE.pop(chat_id, None)
+    refund_action(chat_id, "image")
     lines = [f"enabled: {IMAGE_ENABLED}",
              "route: " + ("gen.pollinations.ai (token)" if POLLINATIONS_API_KEY
                           else f"image.pollinations.ai (keyless, {IMAGE_FREE_MAX_SIDE}px)"),
