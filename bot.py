@@ -826,7 +826,7 @@ IMAGE_TURN_BUDGET = float(os.environ.get("IMAGE_TURN_BUDGET", "240") or "240")
 # Bumped with every change to the image pipeline. /imagetest and the owner-visible failure
 # line print it, so "is my fix actually deployed?" is answered by the bot itself instead of
 # by guessing from a chat screenshot.
-IMAGE_PIPELINE_VERSION = "2026-12-08m"
+IMAGE_PIPELINE_VERSION = "2026-12-08n"
 IMAGE_API_LEGACY = "https://image.pollinations.ai"
 IMAGE_API_GEN = (os.environ.get("POLLINATIONS_IMAGE_BASE", "")
                  .strip().rstrip("/") or "https://gen.pollinations.ai")
@@ -6289,25 +6289,43 @@ HELP = ("❓ *Help*\n\n"
 # rebuilt its surface from 50 commands to one /menu reported that support questions changed
 # from "where is the setting" to real questions. Every handler below still works if someone
 # types it - the published list is the supported path, /menu is the discoverable one.
+# The published list is what a real person needs. Diagnostics, self-improvement and channel
+# tooling used to sit here too, which made the menu look like a developer console - they now
+# live behind /owner, which only the owner's own chat can see.
 PUBLIC_COMMANDS = [
     ("start", "Open the bot"),
     ("menu", "Everything, as buttons"),
     ("help", "How to use me - no commands needed"),
-    ("memory", "What I remember about you"),
+    ("image", "Draw a picture from a description"),
+    ("voice", "Voice replies: /voice on | off"),
+    ("remind", "Set a reminder, e.g. 30m | drink water"),
     ("reminders", "Your reminders"),
-    ("contact", "Message the owner"),
+    ("memory", "What I remember about you"),
+    ("ai", "Ask the AI a question"),
+    ("research", "Search the web and summarise"),
     ("privacy", "What I store, and your data switches"),
     ("forget", "Delete everything I stored about you"),
+    ("contact", "Message the owner"),
 ]
+# Everything below is reached through /owner (one panel, two buttons per row).
 OWNER_COMMANDS = [
-    ("improve", "Propose a change to my own code (owner)"),
-    ("brain", "What I have learned about my failures (owner)"),
+    ("owner", "Owner panel - every admin command as buttons"),
     ("diag", "Diagnostics + live self-test"),
-    ("imagetest", "Run the image pipeline and show each stage (owner)"),
+    ("doctor", "Health check"),
+    ("db", "Memory mirror status"),
+    ("safety", "Content-safety switches"),
+    ("brain", "What I learned from my failures"),
+    ("improve", "Propose a change to my own code"),
+    ("proactive", "Proactive-message settings"),
+    ("channels", "Channel redistribution"),
+    ("welcome", "Group welcome settings"),
+    ("stats", "Usage numbers"),
+    ("setup", "First-run setup"),
+    ("nudge", "Post the Lab nudge now"),
+    ("imagetest", "Run the image pipeline, stage by stage"),
     ("voicecreate", "Design a custom voice"),
     ("voicelist", "Your custom voices"),
     ("voicefind", "Search 2000+ voices"),
-    ("nudge", "Post the Lab nudge now (owner)"),
 ]
 
 AI_HELP = ("🤖 *How to use the AI*\n\nJust type anything and send, for example:\n"
@@ -8425,6 +8443,24 @@ async def on_button(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
         return await _improve_button(u, c)
     if (d or "").startswith("pv_"):
         return await _privacy_button(u, c)
+    if (d or "").startswith("own:"):
+        if not is_owner(q.from_user):
+            log.info("non-owner pressed an owner button: %s", q.from_user.id)
+            await q.answer("Owner only.", show_alert=True)
+            return
+        key = d.split(":", 1)[1]
+        _fn = _owner_handler(key)
+        if _fn is None:
+            await q.answer("Unknown action.", show_alert=True)
+            return
+        log.info("owner panel: %s", key)
+        try:
+            return await _fn(u, c)
+        except Exception as e:  # noqa: BLE001
+            log.warning("owner panel %s failed: %s", key, str(e)[:150])
+            await _send_plain(c.bot, q.message.chat_id,
+                              f"{key} failed: {str(e)[:200]}")
+            return
     if d == "capture":
         remember_member(q.message.chat_id, q.from_user)
         try:
@@ -13278,9 +13314,10 @@ async def _setup_commands(app) -> None:
                         type(_sc).__name__ if _sc else "default", str(e)[:120])
     log.info("command menu set: %s public commands on %s scopes", len(public), len(_scopes))
 
-    # The owner gets three extra commands, not six: /voicecreate, /voicelist and
-    # /voicefind are rare enough to live behind /menu.
-    _extra = {"brain", "improve", "diag", "nudge", "imagetest"}
+    # The owner's own chat gets the admin commands on top of the public list. Everyone else
+    # sees only PUBLIC_COMMANDS - /owner is never published to them.
+    _extra = {"owner", "brain", "improve", "diag", "nudge", "imagetest", "doctor", "db",
+              "safety", "proactive", "channels", "welcome", "stats", "setup"}
     owner_list = public + [BotCommand(c, d) for c, d in OWNER_COMMANDS if c in _extra]
     for oid in OWNER_IDS:
         try:
@@ -13849,6 +13886,71 @@ async def cmd_imagetest(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
         except Exception as e2:  # noqa: BLE001
             lines.append(f"upload: send_document FAILED ({str(e2)[:160]})")
     await _send_plain(c.bot, chat_id, "🧪 Image test\n" + "\n".join(lines))
+
+
+# ---- Owner panel -----------------------------------------------------------------------
+# Every admin command as a button, two per row. The keys are what the callback sends; the
+# handlers are called directly, so a button can never drift from the command it stands for.
+OWNER_PANEL = [
+    ("diag", "🩺 Diagnostics"),
+    ("doctor", "🧪 Health check"),
+    ("db", "🗄 DB mirror"),
+    ("safety", "🛡 Safety"),
+    ("brain", "🧠 Lessons"),
+    ("improve", "🛠 Self-improve"),
+    ("proactive", "📣 Proactive"),
+    ("channels", "📡 Channels"),
+    ("welcome", "👋 Welcome"),
+    ("stats", "📊 Stats"),
+    ("setup", "⚙️ Setup"),
+    ("nudge", "🔔 Nudge now"),
+    ("imagetest", "🖼 Image test"),
+    ("voicecreate", "🎙 Voice create"),
+    ("voicelist", "🎚 My voices"),
+    ("voicefind", "🔎 Find voice"),
+]
+
+
+def _owner_panel_markup() -> InlineKeyboardMarkup:
+    rows, row = [], []
+    for key, label in OWNER_PANEL:
+        row.append(InlineKeyboardButton(label, callback_data=f"own:{key}"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([InlineKeyboardButton("⬅️ Menu", callback_data="menu")])
+    return InlineKeyboardMarkup(rows)
+
+
+def _owner_handler(key: str):
+    """The command function behind a panel button, or None."""
+    return {
+        "diag": cmd_diag, "doctor": cmd_doctor, "db": cmd_db, "safety": cmd_safety,
+        "brain": cmd_brain, "improve": cmd_improve, "proactive": cmd_proactive,
+        "channels": cmd_channels, "welcome": cmd_welcome, "stats": cmd_stats,
+        "setup": cmd_setup, "nudge": cmd_nudge, "imagetest": cmd_imagetest,
+        "voicecreate": cmd_voicecreate, "voicelist": cmd_voicelist,
+        "voicefind": cmd_voicefind,
+    }.get(key)
+
+
+async def cmd_owner(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
+    """Owner-only control panel. A normal user never sees this command, and never gets in.
+
+    The command is published only in the OWNER's command scope, and the handler re-checks
+    the sender, so forwarding the message or guessing the command still lands on a refusal.
+    """
+    if not is_owner(u.effective_user):
+        await _send_plain(c.bot, u.effective_chat.id,
+                          "This command is for the bot owner only.")
+        log.info("non-owner /owner refused for %s", getattr(u.effective_user, "id", "?"))
+        return
+    await u.message.reply_text(
+        "🛠 *Owner panel*\n\nEvery admin command as a button. Nothing here is visible to "
+        "anyone else.",
+        parse_mode="Markdown", reply_markup=_owner_panel_markup())
 
 
 async def cmd_diag(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
@@ -16811,6 +16913,7 @@ def _build_app() -> Application:
     app.add_handler(CommandHandler("welcome", cmd_welcome))
     app.add_handler(CommandHandler("diag", cmd_diag))
     app.add_handler(CommandHandler("imagetest", cmd_imagetest))
+    app.add_handler(CommandHandler("owner", cmd_owner))
     app.add_handler(CommandHandler("improve", cmd_improve))
     app.add_handler(CommandHandler("brain", cmd_brain))
     app.add_handler(CommandHandler("safety", cmd_safety))
