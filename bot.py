@@ -907,6 +907,9 @@ POLLINATIONS_TEXT_MODEL = os.environ.get("POLLINATIONS_TEXT_MODEL", "openai").st
 POLLINATIONS_TEXT_ENABLED = (os.environ.get("POLLINATIONS_TEXT_ENABLED", "false")
                              .strip().lower() in ("1", "true", "yes", "on"))
 _LAST_IMAGE: dict = {}       # chat_id -> epoch of the last image (cooldown)
+# chat_id -> epoch when the Image button (or a bare /image) asked "what should I draw?".
+# Without this, both of those showed a help text and then nothing: no image, no call.
+_IMAGE_ASK: dict = {}
 # chat_id -> {"status": int|str, "body": str, "route": str} for the last failed generation.
 # /diag prints it, so "image nahi aayi" always has a stated reason.
 _LAST_IMAGE_ERR: dict = {}
@@ -5374,6 +5377,27 @@ def parse_image_args(args: list):
     return style, ratio, " ".join(rest).strip()
 
 
+def _image_turn_prompt(chat_id: int, text: str, media, now: float = 0.0) -> str:
+    """The prompt for a direct image turn, or "" when this message is not one.
+
+    Pure on purpose: this decision used to be an inline condition, so it could only be
+    tested by hand in Telegram - which is why a dead end (the Image button printing a help
+    card and drawing nothing) survived several rounds.
+    """
+    if not text or media or not IMAGE_ENABLED:
+        return ""
+    now = now or time.time()
+    asked = _IMAGE_ASK.get(chat_id, 0)
+    asked_recent = bool(asked) and (now - asked) < 300
+    if not (asked_recent or _image_requested(text)):
+        return ""
+    if _file_requested(text) or _voice_requested(text):
+        return ""
+    if len(text) > (400 if asked_recent else 160):
+        return ""
+    return text.strip()[:200]
+
+
 async def _screen_generated_image(data: bytes) -> str:
     """"safe" | "explicit" | "violence" | "unknown" for a freshly generated image.
 
@@ -6263,12 +6287,14 @@ async def cmd_image(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
     # Optional leading words pick a style and/or shape: /image anime tall a girl in a garden
     style, ratio, text = parse_image_args(list(c.args or []))
     if not text:
+        # Was a usage card: a dead end that produced text and no image. Now the next
+        # message in this chat is taken as the description.
+        _IMAGE_ASK[u.effective_chat.id] = time.time()
         await u.message.reply_text(
-            "🎨 *Create an image*\n\nUsage: `/image [style] [shape] <description>`\n\n"
-            f"Styles: {', '.join(IMAGE_PRESETS)}\n"
-            f"Shapes: {', '.join(IMAGE_RATIOS)}\n\n"
-            "Examples:\n`/image anime a girl reading under a tree`\n"
-            "`/image photo wide a chai cup on a wooden table`",
+            "🎨 *What should I draw?*\n\nSend it in one line - for example:\n"
+            "`anime a girl reading under a tree`\n\n"
+            f"Optional first word: style ({', '.join(IMAGE_PRESETS)}) or "
+            f"shape ({', '.join(IMAGE_RATIOS)}).",
             parse_mode="Markdown")
         return
     await _do_image(u, c, text, style, ratio)
@@ -7280,9 +7306,9 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
             # any later suppression could run, the "model busy" line, and a 5-20s wait
             # before the picture even started. The picture is the answer, so it is made
             # here and the turn ends - no text call, no draft, no caption beyond the image.
-            if (text and not media and IMAGE_ENABLED and _image_requested(text)
-                    and not _file_requested(text) and not _voice_requested(text)
-                    and len(text) <= 160):
+            _img_prompt = _image_turn_prompt(chat_id, text, media)
+            if _img_prompt:
+                _IMAGE_ASK.pop(chat_id, None)
                 _why = action_block_reason(chat_id, "image")
                 if _why == "cooldown":
                     # Only a SUCCESSFUL image sets _LAST_IMAGE, so a short action cooldown
@@ -7312,7 +7338,7 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
                 action_allowed(chat_id, "image")      # charge the budget once, on grant
                 progress.set_stage("Drawing")
                 log.info("direct image turn for chat %s - text model skipped", chat_id)
-                if not await send_generated_image(c.bot, chat_id, text.strip()[:200],
+                if not await send_generated_image(c.bot, chat_id, _img_prompt,
                                                   lang=lang):
                     await _send_plain(c.bot, chat_id, _msg(
                         lang,
@@ -8305,9 +8331,11 @@ async def on_button(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
             await q.edit_message_text("Image creation is switched off.",
                                       reply_markup=back_menu())
             return
+        _IMAGE_ASK[q.message.chat_id] = time.time()
         await q.edit_message_text(
-            "🎨 *Create an image*\n\nTo make an image, send:\n`/image <description>`\n\n"
-            "Example: `/image a neon cyberpunk city at night`",
+            "🎨 *Create an image*\n\nWhat should I draw? Send it in one line - for "
+            "example:\n`a neon cyberpunk city at night`\n\n"
+            "(or use `/image <description>` any time)",
             parse_mode="Markdown", reply_markup=back_menu())
     elif d == "menu":
         await q.edit_message_text(WELCOME, parse_mode="Markdown", reply_markup=main_menu())
@@ -13659,7 +13687,7 @@ async def cmd_imagetest(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
     # The test must really run: clear both gates so a cooldown cannot fake a result.
     _LAST_IMAGE.pop(chat_id, None)
     refund_action(chat_id, "image")
-    lines = [f"enabled: {IMAGE_ENABLED}",
+    lines = [build_line(), f"enabled: {IMAGE_ENABLED}",
              "route: " + ("gen.pollinations.ai (token)" if POLLINATIONS_API_KEY
                           else f"image.pollinations.ai (keyless, {IMAGE_FREE_MAX_SIDE}px)"),
              f"model chain: {', '.join(IMAGE_MODELS) if POLLINATIONS_API_KEY else '(single)'}"]
