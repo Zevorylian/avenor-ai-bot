@@ -822,7 +822,7 @@ IMAGE_GEN_TIMEOUT = int(os.environ.get("IMAGE_GEN_TIMEOUT", "100") or "100")
 # Bumped with every change to the image pipeline. /imagetest and the owner-visible failure
 # line print it, so "is my fix actually deployed?" is answered by the bot itself instead of
 # by guessing from a chat screenshot.
-IMAGE_PIPELINE_VERSION = "2026-12-08e"
+IMAGE_PIPELINE_VERSION = "2026-12-08f"
 IMAGE_API_LEGACY = "https://image.pollinations.ai"
 IMAGE_API_GEN = (os.environ.get("POLLINATIONS_IMAGE_BASE", "")
                  .strip().rstrip("/") or "https://gen.pollinations.ai")
@@ -5490,7 +5490,6 @@ async def generate_image(prompt: str, style: str = "", ratio=None):
         clean = f"{clean}, {_IMG_STYLE_BOOSTERS}"
     enc = urllib.parse.quote(clean[:500], safe="")
     keyed = bool(POLLINATIONS_API_KEY)
-    headers = {"Authorization": f"Bearer {POLLINATIONS_API_KEY}"} if keyed else {}
     # Scale the ratio so the LONGER side is IMAGE_SIZE (otherwise both sides clamp to 2048
     # and a 'wide' request comes back square).
     rw, rh = ratio if ratio else (1, 1)
@@ -5501,84 +5500,100 @@ async def generate_image(prompt: str, style: str = "", ratio=None):
         width = min(width, IMAGE_FREE_MAX_SIDE)
         height = min(height, IMAGE_FREE_MAX_SIDE)
     models = list(IMAGE_MODELS)
-    log.info("image gen [%s] route=%s size=%dx%d models=%s", build_line(),
-             "gen(token)" if keyed else "legacy(ip)", width, height, models or ["default"])
+
+    # ROUTES, in order, with a real fallback. A key sends us to the token host, but a bad,
+    # expired or rate-limited key must never be worse than no key at all - that is a
+    # regression this code shipped for one round. The keyless host is always the safety net.
+    routes = []
+    if keyed:
+        routes.append(("gen(token)", IMAGE_API_GEN, "/image/", True))
+    routes.append(("legacy(ip)", IMAGE_API_LEGACY, "/prompt/", False))
+
+    log.info("image gen [%s] routes=%s size=%dx%d models=%s", build_line(),
+             ",".join(r[0] for r in routes), width, height, models or ["default"])
     deadline = time.monotonic() + IMAGE_GEN_TIMEOUT
     _err = ""
-    for model in models:
-        params = {"width": width, "height": height,
-                  "seed": random.randint(1, 2_147_483_647), "private": "true",
-                  "referrer": IMAGE_REFERRER}
-        if model:
-            params["model"] = model
-        if IMAGE_SAFE:
-            params["safe"] = "true"          # strict NSFW filter (family bot)
-        if keyed:
-            params["nologo"] = "true"
-            url = f"{IMAGE_API_GEN}/image/{enc}?" + urllib.parse.urlencode(params)
-        else:
-            url = f"{IMAGE_API_LEGACY}/prompt/{enc}?" + urllib.parse.urlencode(params)
-        _LAST_IMAGE_URL[0] = url
-        for attempt in range(2):
-            if time.monotonic() > deadline:
-                log.warning("image gen: %.0fs budget used up, giving up", IMAGE_GEN_TIMEOUT)
-                _note_image_error(f"timeout after {IMAGE_GEN_TIMEOUT}s",
-                                  "gen(token)" if keyed else "legacy(ip)")
-                return None
-            try:
-                r = await HTTP_IMG.get(url, headers=headers, follow_redirects=True)
-                if r.status_code == 200 and len(r.content or b"") > 1000:
-                    if not _looks_like_image(r.content):
-                        # A 200 that is not a picture is the rate-limit page or an error
-                        # card, not art. Decoding is the only honest test - a magic-byte
-                        # whitelist would also reject a perfectly good WebP.
-                        log.warning("image gen %s -> 200 but not decodable (%d bytes, "
-                                    "starts %r)", model, len(r.content or b""),
-                                    (r.content or b"")[:8])
-                        break
-                    return _brand_image(r.content)
-                if r.status_code in (402, 429):
-                    # The free tier says exactly how long to wait; guessing 5s/10s meant
-                    # giving up while the slot was still closed.
-                    wait = 0.0
-                    try:
-                        wait = float(r.headers.get("retry-after", "") or 0)
-                    except Exception:  # noqa: BLE001
-                        wait = 0.0
-                    wait = max(0.0, wait or 5.0 * (2 ** attempt))
-                    room = max(0.0, deadline - time.monotonic())
-                    # Only wait when the wait leaves room to actually try again. Waiting 60s
-                    # to then give up is a wasted minute the person spends staring at
-                    # "Drawing"; a long Retry-After is answered honestly instead.
-                    if wait > min(30.0, room * 0.6):
-                        log.warning("image gen %s -> HTTP %s, retry-after %.0fs is longer "
-                                    "than this turn can wait", model, r.status_code, wait)
-                        _note_image_error(f"HTTP {r.status_code}, retry-after {wait:.0f}s "
-                                          f"is longer than this turn can wait",
-                                          "gen(token)" if keyed else "legacy(ip)")
-                        return None
-                    log.info("image gen %s -> HTTP %s, waiting %.0fs", model,
-                             r.status_code, wait)
-                    await asyncio.sleep(wait)
-                    continue
-                if r.status_code >= 500:
-                    await asyncio.sleep(2.0 * (attempt + 1))
-                    continue
-                _body = (r.content or b"")[:160].decode("utf-8", "ignore")
-                log.warning("image gen %s -> HTTP %s (%s)", model, r.status_code, _body)
-                _err = "HTTP %s: %s" % (r.status_code, _body[:120])
-                if not keyed and r.status_code in (401, 402, 403):
-                    log.warning("image gen: the keyless route is throttled per IP and this "
-                                "host shares its IP - set POLLINATIONS_API_KEY (free at "
-                                "enter.pollinations.ai) to use the token route")
+    for route_name, base, path, use_key in routes:
+        headers = {"Authorization": f"Bearer {POLLINATIONS_API_KEY}"} if use_key else {}
+        _skip_route = False
+        for model in models:
+            if _skip_route:
                 break
-            except Exception as e:  # noqa: BLE001
-                log.warning("image gen failed (%s): %s", model, str(e)[:120])
-                await asyncio.sleep(2.0 * (attempt + 1))
-    # Keep the SPECIFIC reason (an HTTP status and the body) when there is one - the
-    # generic line is only for "every model answered with nothing".
-    _note_image_error(_err or "no image after every model",
-                      "gen(token)" if keyed else "legacy(ip)")
+            params = {"width": width, "height": height,
+                      "seed": random.randint(1, 2_147_483_647), "private": "true",
+                      "referrer": IMAGE_REFERRER}
+            if model:
+                params["model"] = model
+            if IMAGE_SAFE:
+                params["safe"] = "true"          # strict NSFW filter (family bot)
+            if use_key:
+                params["nologo"] = "true"
+            url = f"{base}{path}{enc}?" + urllib.parse.urlencode(params)
+            _LAST_IMAGE_URL[0] = url
+            for attempt in range(2):
+                if time.monotonic() > deadline:
+                    log.warning("image gen: %.0fs budget used up, giving up",
+                                IMAGE_GEN_TIMEOUT)
+                    _note_image_error(f"timeout after {IMAGE_GEN_TIMEOUT}s", route_name)
+                    return None
+                try:
+                    r = await HTTP_IMG.get(url, headers=headers, follow_redirects=True)
+                    if r.status_code == 200 and len(r.content or b"") > 1000:
+                        if not _looks_like_image(r.content):
+                            # A 200 that is not a picture is the rate-limit page or an
+                            # error card, not art. Decoding is the only honest test - a
+                            # magic-byte whitelist also rejects a good WebP.
+                            log.warning("image gen %s %s -> 200 but not decodable "
+                                        "(%d bytes, starts %r)", route_name, model,
+                                        len(r.content or b""), (r.content or b"")[:8])
+                            _err = "HTTP 200 but not an image"
+                            break
+                        return _brand_image(r.content)
+                    if r.status_code in (402, 429):
+                        wait = 0.0
+                        try:
+                            wait = float(r.headers.get("retry-after", "") or 0)
+                        except Exception:  # noqa: BLE001
+                            wait = 0.0
+                        wait = max(0.0, wait or 5.0 * (2 ** attempt))
+                        room = max(0.0, deadline - time.monotonic())
+                        if wait > min(30.0, room * 0.6):
+                            log.warning("image gen %s %s -> HTTP %s, retry-after %.0fs is "
+                                        "longer than this turn can wait", route_name,
+                                        model, r.status_code, wait)
+                            _err = f"HTTP {r.status_code}, retry-after {wait:.0f}s"
+                            _skip_route = True
+                            break
+                        log.info("image gen %s %s -> HTTP %s, waiting %.0fs", route_name,
+                                 model, r.status_code, wait)
+                        await asyncio.sleep(wait)
+                        continue
+                    if r.status_code >= 500:
+                        await asyncio.sleep(2.0 * (attempt + 1))
+                        continue
+                    _body = (r.content or b"")[:160].decode("utf-8", "ignore")
+                    log.warning("image gen %s %s -> HTTP %s (%s)", route_name, model,
+                                r.status_code, _body)
+                    _err = "HTTP %s: %s" % (r.status_code, _body[:120])
+                    if r.status_code in (401, 403):
+                        # A rejected token will be rejected for every model too - stop this
+                        # route and let the keyless one try.
+                        log.warning("image gen: %s refused the token - falling back", 
+                                    route_name)
+                        _skip_route = True
+                        break
+                    if not use_key and r.status_code == 402:
+                        log.warning("image gen: the keyless route is throttled per IP and "
+                                    "this host shares its IP - set POLLINATIONS_API_KEY "
+                                    "(free at enter.pollinations.ai)")
+                    break
+                except Exception as e:  # noqa: BLE001
+                    log.warning("image gen %s %s failed (%s): %s", route_name, model,
+                                type(e).__name__, str(e)[:120])
+                    _err = f"{type(e).__name__}: {str(e)[:100]}"
+                    await asyncio.sleep(2.0 * (attempt + 1))
+    _note_image_error(_err or "no image after every model and route",
+                      ",".join(r[0] for r in routes))
     return None
 
 
