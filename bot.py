@@ -822,8 +822,11 @@ IMAGE_GEN_TIMEOUT = int(os.environ.get("IMAGE_GEN_TIMEOUT", "100") or "100")
 IMAGE_API_LEGACY = "https://image.pollinations.ai"
 IMAGE_API_GEN = (os.environ.get("POLLINATIONS_IMAGE_BASE", "")
                  .strip().rstrip("/") or "https://gen.pollinations.ai")
-# Documented ceiling of the keyless route.
-IMAGE_FREE_MAX_SIDE = int(os.environ.get("IMAGE_FREE_MAX_SIDE", "768") or "768")
+# Optional ceiling for the keyless route. DEFAULT 0 = do not clamp: the request that worked
+# before any of this asked for IMAGE_SIZE and a model name, and changing both at once was a
+# mistake - if the provider validates either, every image stops. Set it only if you have
+# evidence the provider rejects the bigger size.
+IMAGE_FREE_MAX_SIDE = int(os.environ.get("IMAGE_FREE_MAX_SIDE", "0") or "0")
 IMAGE_REFERRER = os.environ.get("IMAGE_REFERRER", "avenor-ai").strip() or "avenor-ai"
 # Pollinations stamps its own lockup into the bottom-right corner of every free image and
 # IGNORES nologo=true there (pollinations/pollinations PR #13036, merged 2026-08-04), so the
@@ -907,6 +910,9 @@ _LAST_IMAGE: dict = {}       # chat_id -> epoch of the last image (cooldown)
 # chat_id -> {"status": int|str, "body": str, "route": str} for the last failed generation.
 # /diag prints it, so "image nahi aayi" always has a stated reason.
 _LAST_IMAGE_ERR: dict = {}
+# The exact URL of the last attempt. /imagetest prints it so the owner can open the same
+# URL in a browser and see the provider's own answer - no log reading, no guessing.
+_LAST_IMAGE_URL: dict = {}
 HTTP_IMG = httpx.AsyncClient(timeout=httpx.Timeout(100, connect=15))
 
 # ---- Owner / admin ----
@@ -5446,11 +5452,10 @@ async def generate_image(prompt: str, style: str = "", ratio=None):
     scale = IMAGE_SIZE / max(rw, rh)
     width = max(256, min(2048, int(rw * scale)))
     height = max(256, min(2048, int(rh * scale)))
-    if not keyed:
-        # The keyless route is documented as 768x768 max with a single model. Asking for
-        # 1024 and walking three model names was three guaranteed failures per turn.
-        width, height = min(width, IMAGE_FREE_MAX_SIDE), min(height, IMAGE_FREE_MAX_SIDE)
-    models = list(IMAGE_MODELS) if keyed else [""]
+    if IMAGE_FREE_MAX_SIDE > 0:
+        width = min(width, IMAGE_FREE_MAX_SIDE)
+        height = min(height, IMAGE_FREE_MAX_SIDE)
+    models = list(IMAGE_MODELS)
     log.info("image gen route=%s size=%dx%d models=%s",
              "gen(token)" if keyed else "legacy(ip)", width, height, models or ["default"])
     deadline = time.monotonic() + IMAGE_GEN_TIMEOUT
@@ -5468,17 +5473,23 @@ async def generate_image(prompt: str, style: str = "", ratio=None):
             url = f"{IMAGE_API_GEN}/image/{enc}?" + urllib.parse.urlencode(params)
         else:
             url = f"{IMAGE_API_LEGACY}/prompt/{enc}?" + urllib.parse.urlencode(params)
+        _LAST_IMAGE_URL[0] = url
         for attempt in range(2):
             if time.monotonic() > deadline:
                 log.warning("image gen: %.0fs budget used up, giving up", IMAGE_GEN_TIMEOUT)
+                _note_image_error(f"timeout after {IMAGE_GEN_TIMEOUT}s",
+                                  "gen(token)" if keyed else "legacy(ip)")
                 return None
             try:
                 r = await HTTP_IMG.get(url, headers=headers, follow_redirects=True)
                 if r.status_code == 200 and len(r.content or b"") > 1000:
-                    if not (r.content[:3] == b"\xff\xd8\xff" or r.content[:8] == b"\x89PNG\r\n\x1a\n"):
-                        # A 200 that is not an image is the rate-limit page, not a picture.
-                        log.warning("image gen %s -> 200 but not an image (%d bytes)",
-                                    model, len(r.content or b""))
+                    if not _looks_like_image(r.content):
+                        # A 200 that is not a picture is the rate-limit page or an error
+                        # card, not art. Decoding is the only honest test - a magic-byte
+                        # whitelist would also reject a perfectly good WebP.
+                        log.warning("image gen %s -> 200 but not decodable (%d bytes, "
+                                    "starts %r)", model, len(r.content or b""),
+                                    (r.content or b"")[:8])
                         break
                     return _brand_image(r.content)
                 if r.status_code in (402, 429):
@@ -5497,6 +5508,9 @@ async def generate_image(prompt: str, style: str = "", ratio=None):
                     if wait > min(30.0, room * 0.6):
                         log.warning("image gen %s -> HTTP %s, retry-after %.0fs is longer "
                                     "than this turn can wait", model, r.status_code, wait)
+                        _note_image_error(f"HTTP {r.status_code}, retry-after {wait:.0f}s "
+                                          f"is longer than this turn can wait",
+                                          "gen(token)" if keyed else "legacy(ip)")
                         return None
                     log.info("image gen %s -> HTTP %s, waiting %.0fs", model,
                              r.status_code, wait)
@@ -5521,6 +5535,17 @@ async def generate_image(prompt: str, style: str = "", ratio=None):
     _note_image_error(_err or "no image after every model",
                       "gen(token)" if keyed else "legacy(ip)")
     return None
+
+
+def _looks_like_image(data: bytes) -> bool:
+    """True when these bytes actually decode as a picture (any format Pillow knows)."""
+    try:
+        from PIL import Image as _Img
+        im = _Img.open(io.BytesIO(data))
+        im.verify()
+        return True
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _note_image_error(reason: str, route: str = "") -> None:
@@ -8059,7 +8084,6 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
                               "कुछ और पूछिए - मदद करता हूँ.",
                            hinglish="Ye meri internal baat hai, iske baare me main nahi "
                                     "bata sakta. Aur kuch poochho - madad karta hoon.")
-            _busy_note = False
             if (ans or "").strip() == BUSY_MSG:
                 _lesson("model_busy", text, chat_id)
                 _fallback_line = _msg(lang,
@@ -8071,7 +8095,6 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
                                        "sources se bhi kuch nahi mila). Thodi der baad "
                                        "dobara bhejo.")
                 clean = await _live_fallback(text, chat_id, pre_research, lang) or _fallback_line
-                _busy_note = (clean == _fallback_line)
             else:
                 clean = clean_reply(ans)
             if not clean:
@@ -8106,7 +8129,6 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
                                   hinglish="Abhi jawab nahi ban paya (model busy hai). "
                                            "Thodi der baad dobara bhejo.")
                     clean = await _live_fallback(text, chat_id, pre_research, lang) or _fallback_line
-                    _busy_note = (clean == _fallback_line)
             # ---- NATURAL-LANGUAGE FILE FALLBACK
             # --------------------------------- The model did not emit [file:],
             # but the person clearly asked for a file in plain words (no
@@ -13619,6 +13641,10 @@ async def cmd_imagetest(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
     err = _LAST_IMAGE_ERR.get(0)
     if err:
         lines.append(f"error: {str(err.get('reason', ''))[:220]}")
+    _u = _LAST_IMAGE_URL.get(0, "")
+    if _u:
+        lines.append("url: " + _u[:400] + "\n(open this in a browser - the provider's own "
+                                         "answer is what the bot got)")
     if not data:
         lines.append("RESULT: generation failed - nothing to send")
         await _send_plain(c.bot, chat_id, "🧪 Image test\n" + "\n".join(lines))
