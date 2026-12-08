@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/banner.png" alt="Avenor AI — a self-hosted Telegram AI assistant with a small dark mascot, Hindi/Hinglish/English, live web, real files" width="100%">
+  <img src="assets/banner.png" alt="Avenor AI — self-hosted Telegram AI assistant: Hindi, Hinglish, English, live web, real files" width="100%">
 </p>
 
 <h1 align="center">Avenor AI</h1>
@@ -158,9 +158,9 @@ scan, and an SSRF guard on every outbound fetch.
 
 ## Architecture
 
-![How one message flows through Avenor: clients, bot.py wiring, prompt layer, model chain, tools, outputs, self-improvement loop](assets/architecture.png)
+![Request lifecycle: inbound, classify, compose the prompt, answer with tools, persist, deliver — plus the owner-approved self-improvement loop](assets/architecture.png)
 
-Every box in that picture is a real file or a real code path in this repository:
+Every step in that picture maps to a real file or a real code path in this repository:
 
 | Layer | File | Responsibility |
 |---|---|---|
