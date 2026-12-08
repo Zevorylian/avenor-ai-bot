@@ -142,15 +142,21 @@ def _inpaint(img, rect) -> None:
     img.paste(patch, (left, top), mask)
 
 
-def _changed_ratio(img, rect, before: bytes) -> float:
-    """Fraction of sampled bytes that differ - did the erase actually touch the pixels."""
-    after = img.crop(rect).tobytes()
-    n = min(len(before), len(after))
-    if not n:
+def _white_ratio(img, rect) -> float:
+    """Fraction of near-white pixels in `rect` - how much lockup is still readable there.
+
+    The first review compared bytes and called a flat image "unchanged" (an interpolated
+    fill on a flat wash legitimately looks identical), which fired three false alarms and a
+    pointless widening. What actually matters is whether bright glyph pixels survived.
+    """
+    try:
+        crop = img.crop(rect).convert("L")
+        data = crop.tobytes()
+    except Exception:  # noqa: BLE001
         return 0.0
-    step = 97
-    a, b = before[:n:step], after[:n:step]
-    return sum(1 for x, y in zip(a, b) if x != y) / max(1, len(a))
+    if not data:
+        return 0.0
+    return sum(1 for v in data if v >= 232) / len(data)
 
 
 def _mark_image(mark_path: str, box_h: int):
@@ -238,20 +244,19 @@ def apply_brand(data: bytes, mark_path: str = "", label: str = "Avenor",
             return data
 
         # 1 + 2: erase, then review the erase. Retry wider when the pixels did not move.
-        rect = erase_rect(w, h)
         for attempt in range(3):
             rect = erase_rect(w, h, grow=attempt)
-            before = img.crop(rect).tobytes()
+            before = _white_ratio(img, rect)
             _inpaint(img, rect)
-            ratio = _changed_ratio(img, rect, before)
-            if ratio > 0.5:
-                log.info("image brand: %dx%d lockup erased at %s (%.0f%% of pixels changed)",
-                         w, h, rect, ratio * 100)
+            after = _white_ratio(img, rect)
+            if after <= max(0.004, before * 0.15):
+                log.info("image brand: %dx%d lockup erased at %s (bright pixels %.1f%% -> "
+                         "%.1f%%)", w, h, rect, before * 100, after * 100)
                 break
-            log.warning("image brand: erase pass %d changed only %.0f%% - widening",
-                        attempt + 1, ratio * 100)
+            log.warning("image brand: erase pass %d left %.1f%% bright pixels - widening",
+                        attempt + 1, after * 100)
         else:
-            log.warning("image brand: erase never changed the corner; stamping anyway")
+            log.warning("image brand: erase never cleared the corner; stamping anyway")
 
         # 3: the small mark. `stamp=False` is for tests that must see the erase alone.
         if stamp:

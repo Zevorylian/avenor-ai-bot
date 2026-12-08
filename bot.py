@@ -806,7 +806,12 @@ IMAGE_MODELS = ([m.strip() for m in os.environ.get("IMAGE_MODELS", "").split(","
 IMAGE_SIZE = int(os.environ.get("IMAGE_SIZE", "1024") or "1024")
 IMAGE_SAFE = os.environ.get("IMAGE_SAFE", "true").strip().lower() in ("1", "true", "yes", "on")
 IMAGE_STYLE = os.environ.get("IMAGE_STYLE", "false").strip().lower() in ("1", "true", "yes", "on")
-IMAGE_COOLDOWN = int(os.environ.get("IMAGE_COOLDOWN", "15") or "15")
+# Pollinations free tier allows ONE image per IP every ~45s. A 15s cooldown meant the
+# second request in that window always failed with 402, so the bot reported "image
+# nahi ban payi" for a limit it could have simply waited out.
+IMAGE_COOLDOWN = int(os.environ.get("IMAGE_COOLDOWN", "45") or "45")
+# Hard ceiling for one generation attempt across all models, so a turn can never hang.
+IMAGE_GEN_TIMEOUT = int(os.environ.get("IMAGE_GEN_TIMEOUT", "100") or "100")
 IMAGE_REFERRER = os.environ.get("IMAGE_REFERRER", "avenor-ai").strip() or "avenor-ai"
 # Pollinations stamps its own lockup into the bottom-right corner of every free image and
 # IGNORES nologo=true there (pollinations/pollinations PR #13036, merged 2026-08-04), so the
@@ -863,7 +868,7 @@ POLLINATIONS_TEXT_MODEL = os.environ.get("POLLINATIONS_TEXT_MODEL", "openai").st
 POLLINATIONS_TEXT_ENABLED = (os.environ.get("POLLINATIONS_TEXT_ENABLED", "false")
                              .strip().lower() in ("1", "true", "yes", "on"))
 _LAST_IMAGE: dict = {}       # chat_id -> epoch of the last image (cooldown)
-HTTP_IMG = httpx.AsyncClient(timeout=150)
+HTTP_IMG = httpx.AsyncClient(timeout=httpx.Timeout(100, connect=15))
 
 # ---- Owner / admin ----
 OWNER_IDS = {int(x) for x in re.findall(r"\d+", os.environ.get("OWNER_IDS", ""))}
@@ -3969,6 +3974,31 @@ def action_allowed(chat_id: int, kind: str, query: str = "") -> bool:
     return True
 
 
+def action_block_reason(chat_id: int, kind: str, query: str = "") -> str:
+    """Why action_allowed() would refuse: "" if it would allow, else "cooldown" or "cap".
+
+    The boolean was not enough. A 60s image cooldown and a used-up DAILY cap produced the
+    same silence, so the bot could not tell the person which one it was - and "aaj ki limit
+    poori ho gayi" for a 60-second wait is simply false.
+    """
+    cool, cap = ACTION_LIMITS.get(kind, (ACTION_COOLDOWN, ACTION_DAILY_CAP))
+    key = (chat_id, kind)
+    if _ACTION_TURN.get(key) == _turn_id(chat_id):
+        return ""
+    now = time.time()
+    q = (query or "").strip().lower()[:120]
+    cool_key = (chat_id, kind, q) if (kind == "search" and q) else key
+    if now - _ACTION_LAST.get(cool_key, 0.0) < cool:
+        return "cooldown"
+    day = now_local().strftime("%Y-%m-%d")
+    d, n = _ACTION_DAY.get(key, (day, 0))
+    if d != day:
+        n = 0
+    if cap and n >= cap:
+        return "cap"
+    return ""
+
+
 PRIVACY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "privacy-policy.md")
 
 
@@ -5350,6 +5380,7 @@ async def generate_image(prompt: str, style: str = "", ratio=None):
     scale = IMAGE_SIZE / max(rw, rh)
     width = max(256, min(2048, int(rw * scale)))
     height = max(256, min(2048, int(rh * scale)))
+    deadline = time.monotonic() + IMAGE_GEN_TIMEOUT
     for model in IMAGE_MODELS:
         params = {"model": model, "width": width, "height": height,
                   "seed": random.randint(1, 2_147_483_647), "private": "true",
@@ -5361,12 +5392,38 @@ async def generate_image(prompt: str, style: str = "", ratio=None):
             params["safe"] = "true"          # strict NSFW filter (family bot)
         url = f"https://image.pollinations.ai/prompt/{enc}?" + urllib.parse.urlencode(params)
         for attempt in range(2):
+            if time.monotonic() > deadline:
+                log.warning("image gen: %.0fs budget used up, giving up", IMAGE_GEN_TIMEOUT)
+                return None
             try:
                 r = await HTTP_IMG.get(url, headers=headers, follow_redirects=True)
                 if r.status_code == 200 and len(r.content or b"") > 1000:
+                    if not (r.content[:3] == b"\xff\xd8\xff" or r.content[:8] == b"\x89PNG\r\n\x1a\n"):
+                        # A 200 that is not an image is the rate-limit page, not a picture.
+                        log.warning("image gen %s -> 200 but not an image (%d bytes)",
+                                    model, len(r.content or b""))
+                        break
                     return _brand_image(r.content)
-                if r.status_code in (402, 429):          # rate / payment gate - back off
-                    await asyncio.sleep(min(20.0, 5.0 * (2 ** attempt)))
+                if r.status_code in (402, 429):
+                    # The free tier says exactly how long to wait; guessing 5s/10s meant
+                    # giving up while the slot was still closed.
+                    wait = 0.0
+                    try:
+                        wait = float(r.headers.get("retry-after", "") or 0)
+                    except Exception:  # noqa: BLE001
+                        wait = 0.0
+                    wait = max(0.0, wait or 5.0 * (2 ** attempt))
+                    room = max(0.0, deadline - time.monotonic())
+                    # Only wait when the wait leaves room to actually try again. Waiting 60s
+                    # to then give up is a wasted minute the person spends staring at
+                    # "Drawing"; a long Retry-After is answered honestly instead.
+                    if wait > min(30.0, room * 0.6):
+                        log.warning("image gen %s -> HTTP %s, retry-after %.0fs is longer "
+                                    "than this turn can wait", model, r.status_code, wait)
+                        return None
+                    log.info("image gen %s -> HTTP %s, waiting %.0fs", model,
+                             r.status_code, wait)
+                    await asyncio.sleep(wait)
                     continue
                 if r.status_code >= 500:
                     await asyncio.sleep(2.0 * (attempt + 1))
@@ -6015,7 +6072,8 @@ async def _do_image(u: Update, c: ContextTypes.DEFAULT_TYPE, prompt: str,
     if time.time() - _LAST_IMAGE.get(chat_id, 0) < IMAGE_COOLDOWN:
         await _send_plain(c.bot, chat_id, "🎨 One image at a time - try again in a few seconds.")
         return
-    await _send_plain(c.bot, chat_id, f"🎨 Creating: {prompt[:200]}")
+    # No "Creating: ..." line any more: the upload action already says the picture is
+    # coming, and the owner's rule is image alone, not image plus chatter.
     if not await send_generated_image(c.bot, chat_id, prompt, style, ratio,
                                       lang=detect_language(prompt)):
         await _send_plain(c.bot, chat_id,
@@ -7012,7 +7070,7 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
                     pre_image = (_p, "image/jpeg", _state)
         except Exception as e:  # noqa: BLE001
             log.debug("profile photo lookup failed: %s", e)
-    # Images are made ONLY through /image - normal messages never trigger one.
+    # Images CAN come from a plain message (auto-image below), not only from /image.
     # A voice reply is sent when: the input is voice, voice mode is on, or the user
     # writes "voicemessage" / "/voicemessage" (keyword is stripped from the question).
     want_voice = was_audio or force_voice or (chat_id in VOICE_CHATS)
@@ -7040,6 +7098,47 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
         reacted = False
         try:
             _t0 = time.monotonic()
+            # ---- A PLAIN-WORD IMAGE REQUEST NEVER TOUCHES THE TEXT MODEL ---------------
+            # Asking the model first is what produced every symptom reported so far: its
+            # chatter ("What a beautiful scene!") STREAMED into the chat as a draft before
+            # any later suppression could run, the "model busy" line, and a 5-20s wait
+            # before the picture even started. The picture is the answer, so it is made
+            # here and the turn ends - no text call, no draft, no caption beyond the image.
+            if (text and not media and IMAGE_ENABLED and _image_requested(text)
+                    and not _file_requested(text) and not _voice_requested(text)
+                    and len(text) <= 160):
+                _why = action_block_reason(chat_id, "image")
+                if not _why and time.time() - _LAST_IMAGE.get(chat_id, 0) < IMAGE_COOLDOWN:
+                    _why = "cooldown"
+                if _why:
+                    if _why == "cooldown":
+                        _blocked = _msg(
+                            lang,
+                            en="One image a minute - give me a few seconds.",
+                            hi="एक मिनट में एक image - कुछ सेकंड रुकिए.",
+                            hinglish="Ek minute me ek image - thodi der ruko.")
+                    else:
+                        _blocked = _msg(
+                            lang,
+                            en="I've hit today's image limit for this chat. Ask again "
+                               "tomorrow.",
+                            hi="इस chat की आज की image limit पूरी हो गई है. कल दोबारा कहिए.",
+                            hinglish="Is chat ki aaj ki image limit poori ho gayi hai. Kal "
+                                     "dobara kaho.")
+                    log.info("image blocked for chat %s (%s)", chat_id, _why)
+                    await _send_plain(c.bot, chat_id, _blocked)
+                    return
+                action_allowed(chat_id, "image")      # charge the budget once, on grant
+                progress.set_stage("Drawing")
+                log.info("direct image turn for chat %s - text model skipped", chat_id)
+                if not await send_generated_image(c.bot, chat_id, text.strip()[:200],
+                                                  lang=lang):
+                    await _send_plain(c.bot, chat_id, _msg(
+                        lang,
+                        en="Couldn't make that image right now. Try again in a minute.",
+                        hi="अभी image नहीं बन पाई. थोड़ी देर बाद दोबारा भेजिए.",
+                        hinglish="Abhi image nahi ban payi. Thodi der baad dobara bhejo."))
+                return
             if media:
                 progress.set_stage("Reading")      # fetching + reading what they sent
             image, audio, doc, media_state, transcript = await _prepare_media(c, media)
@@ -7737,7 +7836,7 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
                 if action_allowed(chat_id, "image"):
                     auto_image = am.group(1).strip()
                 else:
-                    image_skip = "cap"
+                    image_skip = action_block_reason(chat_id, "image") or "cap"
             elif text and _image_requested(text):
                 # No [image:] tag, but they asked for a picture in plain words (no command).
                 if action_allowed(chat_id, "image"):
@@ -7746,9 +7845,9 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
                 else:
                     # The old code silently did nothing here: the person asked for a
                     # picture, got a chatty line and no picture, and was never told why.
-                    image_skip = "cap"
-                    log.info("image wanted but the image budget is used up for chat %s",
-                             chat_id)
+                    image_skip = action_block_reason(chat_id, "image") or "cap"
+                    log.info("image wanted but blocked for chat %s (%s)", chat_id,
+                             image_skip)
 
             rem = _REMEMBER_TAG_RE.search(ans)
             if rem:
@@ -7948,15 +8047,16 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
                         en="Couldn't make that image right now. Try again in a minute.",
                         hi="अभी image नहीं बन पाई. थोड़ी देर बाद दोबारा भेजिए.",
                         hinglish="Abhi image nahi ban payi. Thodi der baad dobara bhejo."))
-            elif image_skip == "cap":
+            elif image_skip:
                 await _send_plain(c.bot, chat_id, _msg(
                     lang,
-                    en="I've hit today's image limit for this chat. Ask again tomorrow, "
-                       "or use /image for a single one.",
-                    hi="इस chat की आज की image limit पूरी हो गई है. कल दोबारा कहिए, या "
-                       "एक के लिए /image इस्तेमाल कीजिए.",
-                    hinglish="Is chat ki aaj ki image limit poori ho gayi hai. Kal dobara "
-                             "kaho, ya ek ke liye /image use karo."))
+                    en=("One image a minute - give me a few seconds." if image_skip == "cooldown"
+                        else "I've hit today's image limit for this chat. Ask again tomorrow."),
+                    hi=("एक मिनट में एक image - कुछ सेकंड रुकिए." if image_skip == "cooldown"
+                        else "इस chat की आज की image limit पूरी हो गई है. कल दोबारा कहिए."),
+                    hinglish=("Ek minute me ek image - thodi der ruko." if image_skip == "cooldown"
+                              else "Is chat ki aaj ki image limit poori ho gayi hai. Kal "
+                                   "dobara kaho.")))
 
             if client is not None and want_voice and not speakable(clean):
                 # The reply was pure scaffolding ("ye raha ... draft") with nothing in it.
