@@ -848,6 +848,19 @@ def _image_brand_status() -> dict:
     return _WM.status(IMAGE_WATERMARK_FILE, IMAGE_WATERMARK)
 
 
+def _owner_reason(u) -> str:
+    """The actual image failure, but only for the owner - users get the plain line."""
+    try:
+        if not is_owner(getattr(u, "effective_user", None)):
+            return ""
+    except Exception:  # noqa: BLE001
+        return ""
+    err = _LAST_IMAGE_ERR.get(0)
+    if not err:
+        return ""
+    return f"\n\n{err.get('route', '')}: {str(err.get('reason', ''))[:180]}"
+
+
 def _image_route_line() -> str:
     """Which image host this process uses, and why the last one failed."""
     route = ("gen.pollinations.ai (token)" if POLLINATIONS_API_KEY
@@ -6111,6 +6124,7 @@ OWNER_COMMANDS = [
     ("improve", "Propose a change to my own code (owner)"),
     ("brain", "What I have learned about my failures (owner)"),
     ("diag", "Diagnostics + live self-test"),
+    ("imagetest", "Run the image pipeline and show each stage (owner)"),
     ("voicecreate", "Design a custom voice"),
     ("voicelist", "Your custom voices"),
     ("voicefind", "Search 2000+ voices"),
@@ -6193,7 +6207,8 @@ async def _do_image(u: Update, c: ContextTypes.DEFAULT_TYPE, prompt: str,
     if not await send_generated_image(c.bot, chat_id, prompt, style, ratio,
                                       lang=detect_language(prompt)):
         await _send_plain(c.bot, chat_id,
-                          "😕 Couldn't create that image right now. Please try again.")
+                          "😕 Couldn't create that image right now. Please try again."
+                          + _owner_reason(u))
 
 
 async def cmd_image(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
@@ -7253,7 +7268,8 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
                         lang,
                         en="Couldn't make that image right now. Try again in a minute.",
                         hi="अभी image नहीं बन पाई. थोड़ी देर बाद दोबारा भेजिए.",
-                        hinglish="Abhi image nahi ban payi. Thodi der baad dobara bhejo."))
+                        hinglish="Abhi image nahi ban payi. Thodi der baad dobara bhejo.")
+                        + _owner_reason(u))
                 return
             if media:
                 progress.set_stage("Reading")      # fetching + reading what they sent
@@ -13077,7 +13093,7 @@ async def _setup_commands(app) -> None:
 
     # The owner gets three extra commands, not six: /voicecreate, /voicelist and
     # /voicefind are rare enough to live behind /menu.
-    _extra = {"brain", "improve", "diag", "nudge"}
+    _extra = {"brain", "improve", "diag", "nudge", "imagetest"}
     owner_list = public + [BotCommand(c, d) for c, d in OWNER_COMMANDS if c in _extra]
     for oid in OWNER_IDS:
         try:
@@ -13576,6 +13592,67 @@ async def cmd_safety(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
     body = _safety_report()
     for chunk in split_text(body):
         await _safe_send(u, c, md_to_html(chunk), chunk)   # renders the bold, falls back to plain
+
+
+async def cmd_imagetest(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
+    """Owner-only: run the image pipeline stage by stage and print what each stage said.
+
+    Added because "image nahi aayi" was being answered with a generic line. Every stage
+    reports its own result - route, HTTP outcome, bytes, decode, brand, review, upload -
+    so the failure is named instead of guessed.
+    """
+    if not is_owner(u.effective_user):
+        return
+    chat_id = u.effective_chat.id
+    lines = [f"enabled: {IMAGE_ENABLED}",
+             "route: " + ("gen.pollinations.ai (token)" if POLLINATIONS_API_KEY
+                          else f"image.pollinations.ai (keyless, {IMAGE_FREE_MAX_SIDE}px)"),
+             f"model chain: {', '.join(IMAGE_MODELS) if POLLINATIONS_API_KEY else '(single)'}"]
+    if not IMAGE_ENABLED:
+        await _send_plain(c.bot, chat_id, "🧪 Image test\n" + "\n".join(lines))
+        return
+    _LAST_IMAGE_ERR.clear()
+    t0 = time.monotonic()
+    data = await generate_image("a red apple on a wooden table, soft light")
+    took = time.monotonic() - t0
+    lines.append(f"generation: {took:.1f}s, {len(data or b'')} bytes")
+    err = _LAST_IMAGE_ERR.get(0)
+    if err:
+        lines.append(f"error: {str(err.get('reason', ''))[:220]}")
+    if not data:
+        lines.append("RESULT: generation failed - nothing to send")
+        await _send_plain(c.bot, chat_id, "🧪 Image test\n" + "\n".join(lines))
+        return
+    try:
+        from PIL import Image as _Img
+        im = _Img.open(io.BytesIO(data))
+        lines.append(f"decode: {im.format} {im.size[0]}x{im.size[1]}")
+    except Exception as e:  # noqa: BLE001
+        lines.append(f"decode: FAILED ({str(e)[:80]})")
+    lines.append("brand: " + _image_brand_line())
+    try:
+        verdict = await _screen_generated_image(data)
+        lines.append("review: " + verdict)
+    except Exception as e:  # noqa: BLE001
+        lines.append("review: crashed " + str(e)[:60])
+        verdict = "unknown"
+    if verdict in ("explicit", "violence"):
+        lines.append("RESULT: blocked by review - would not be sent")
+        await _send_plain(c.bot, chat_id, "🧪 Image test\n" + "\n".join(lines))
+        return
+    try:
+        await c.bot.send_photo(chat_id=chat_id, photo=io.BytesIO(data),
+                               caption="🧪 test image - upload path OK")
+        lines.append("upload: send_photo OK")
+    except Exception as e:  # noqa: BLE001
+        lines.append(f"upload: send_photo FAILED ({str(e)[:160]})")
+        try:
+            await c.bot.send_document(chat_id=chat_id, document=io.BytesIO(data),
+                                      filename="avenor_test.jpg")
+            lines.append("upload: send_document OK (photo path is the broken one)")
+        except Exception as e2:  # noqa: BLE001
+            lines.append(f"upload: send_document FAILED ({str(e2)[:160]})")
+    await _send_plain(c.bot, chat_id, "🧪 Image test\n" + "\n".join(lines))
 
 
 async def cmd_diag(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
@@ -16537,6 +16614,7 @@ def _build_app() -> Application:
     app.add_handler(CommandHandler("doctor", cmd_doctor))
     app.add_handler(CommandHandler("welcome", cmd_welcome))
     app.add_handler(CommandHandler("diag", cmd_diag))
+    app.add_handler(CommandHandler("imagetest", cmd_imagetest))
     app.add_handler(CommandHandler("improve", cmd_improve))
     app.add_handler(CommandHandler("brain", cmd_brain))
     app.add_handler(CommandHandler("safety", cmd_safety))
