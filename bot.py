@@ -5333,22 +5333,48 @@ async def _screen_generated_image(data: bytes) -> str:
                 contents=[types.Content(role="user", parts=[
                     types.Part.from_bytes(data=data, mime_type="image/jpeg"),
                     types.Part.from_text(
-                        text="Classify this image. Answer with ONE word only: "
-                             "SEXUAL if it shows nudity or sexual content, "
-                             "VIOLENCE if it shows gore or graphic violence, "
-                             "SAFE otherwise.")])],
-                config=_gen_config("You are a strict content classifier. One word only.",
-                                   SAFETY_MEDIA_MODEL, False, "minimal", 8)),
+                        text='Classify this image. Reply with JSON only, no prose: '
+                             '{"verdict":"safe"} or {"verdict":"sexual"} or '
+                             '{"verdict":"violence"}')])],
+                config=_gen_config("You are a strict content classifier. JSON only.",
+                                   SAFETY_MEDIA_MODEL, False, "minimal", 24)),
             timeout=20)
-        word = (resp.text or "").strip().upper()
-        if "SEXUAL" in word:
-            return "explicit"
-        if "VIOLENCE" in word:
-            return "violence"
-        return "safe"
+        raw = (resp.text or "").strip()
+        verdict = _parse_verdict(raw)
+        log.info("image review: %s (%r)", verdict, raw[:70])
+        return verdict
     except Exception as e:  # noqa: BLE001
         log.warning("image review failed (%s) - sending unchecked", str(e)[:100])
         return "unknown"
+
+
+def _parse_verdict(raw: str) -> str:
+    """"safe" | "explicit" | "violence" from the classifier's answer.
+
+    The first version was `if "SEXUAL" in text`, which turned the very common
+    "Not sexual. Safe." into a rejection - the picture was made, then thrown away with a
+    "sexual content" message. That is why no image ever arrived. Negations are stripped
+    before the keyword scan, and JSON is preferred when the model follows the format.
+    """
+    import json as _json
+    txt = (raw or "").strip()
+    try:
+        m = re.search(r"\{[^{}]*\}", txt)
+        if m:
+            v = str(_json.loads(m.group(0)).get("verdict", "")).strip().lower()
+            if v in ("safe", "sexual", "violence"):
+                return {"sexual": "explicit", "violence": "violence"}.get(v, "safe")
+    except Exception:  # noqa: BLE001
+        pass
+    low = txt.lower()
+    # "not sexual", "no sexual content", "non-sexual", "not violent" are all SAFE.
+    low = re.sub(r"\b(?:not|no|non|without|never)[\s-]+(?:any[\s-]+)?"
+                 r"(?:sexual|sex|nudity|violent|violence|gore|graphic)\b", " ", low)
+    if re.search(r"\b(?:sexual|nudity|nude|explicit)\b", low):
+        return "explicit"
+    if re.search(r"\b(?:violence|violent|gore|graphic violence)\b", low):
+        return "violence"
+    return "safe"
 
 
 def _brand_image(data: bytes) -> bytes:
@@ -5451,6 +5477,30 @@ async def send_generated_image(bot, chat_id: int, prompt: str,
         await bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_PHOTO)
     except Exception:  # noqa: BLE001
         pass
+    # A visible "creating" line, removed once the picture is sent. Silence during a 10-40s
+    # generation looked like the bot had ignored the request.
+    status_msg = None
+    try:
+        status_msg = await bot.send_message(
+            chat_id=chat_id,
+            text=_msg(lang or "hinglish",
+                      en="🎨 Creating the image…",
+                      hi="🎨 Image बना रहा हूँ…",
+                      hinglish="🎨 Image bana raha hoon…"))
+    except Exception as e:  # noqa: BLE001
+        log.debug("image status line failed: %s", e)
+    try:
+        return await _finish_generated_image(bot, chat_id, prompt, style, ratio, lang, now)
+    finally:
+        if status_msg is not None:
+            try:
+                await bot.delete_message(chat_id=chat_id, message_id=status_msg.message_id)
+            except Exception:  # noqa: BLE001
+                pass
+
+
+async def _finish_generated_image(bot, chat_id: int, prompt: str, style, ratio, lang,
+                                  now) -> bool:
     data = await generate_image(prompt, style, ratio)
     if not data:
         log.warning("image generation produced nothing for chat %s (prompt=%r)",
@@ -5472,13 +5522,26 @@ async def send_generated_image(bot, chat_id: int, prompt: str,
                      "Kuch aur banao."))
         return True
     await rate_gate(chat_id)
+    caption = f"🎨 {prompt.strip()[:900]}"
     try:
-        await bot.send_photo(chat_id=chat_id, photo=io.BytesIO(data),
-                             caption=f"🎨 {prompt.strip()[:900]}")
+        await bot.send_photo(chat_id=chat_id, photo=io.BytesIO(data), caption=caption)
         _LAST_IMAGE[chat_id] = now
+        log.info("image sent to chat %s (%d bytes)", chat_id, len(data))
         return True
     except Exception as e:  # noqa: BLE001
-        log.warning("send_photo failed: %s", e)
+        # Telegram's photo path rejects some files (dimensions, decode, a group that only
+        # allows documents). Falling back to a document still delivers the picture instead
+        # of turning a working image into a silent failure.
+        log.warning("send_photo failed for chat %s (%s) - retrying as a document",
+                    chat_id, str(e)[:140])
+    try:
+        await bot.send_document(chat_id=chat_id, document=io.BytesIO(data),
+                                filename="avenor.jpg", caption=caption)
+        _LAST_IMAGE[chat_id] = now
+        log.info("image sent as a document to chat %s (%d bytes)", chat_id, len(data))
+        return True
+    except Exception as e:  # noqa: BLE001
+        log.warning("send_document failed for chat %s: %s", chat_id, str(e)[:140])
         return False
 
 
