@@ -3474,7 +3474,9 @@ _FILE_WANT_RE = re.compile(
 # language, so this is a small set of shapes rather than one English phrase.
 _IMAGE_NOUN = (r"(?:image|images|photo|photos|picture|pictures|pic|pics|drawing|logo|poster|"
                r"design|art|artwork|wallpaper|avatar|thumbnail|banner|illustration|"
-               r"tasveer|tasvir|chitra|फोटो|तस्वीर|चित्र|इमेज|लोगो|पोस्टर|डिज़ाइन)")
+               r"scene|scenery|portrait|character|cartoon|sticker|"
+               r"tasveer|tasvir|chitra|drishya|nazara|"
+               r"फोटो|तस्वीर|चित्र|इमेज|लोगो|पोस्टर|डिज़ाइन|दृश्य|नज़ारा|कार्टून)")
 _IMAGE_VERB = (r"(?:bana|banao|banaye|banaao|banado|bana\s*do|create|make|generate|draw|"
                r"sketch|paint|illustrate|design|dedo|de\s*do|chahiye|chaiye|"
                r"बनाओ|बनाइए|बना\s*दो|चाहिए|बनायें|बनाएं)")
@@ -5383,6 +5385,8 @@ async def send_generated_image(bot, chat_id: int, prompt: str,
         return False
     now = time.time()
     if now - _LAST_IMAGE.get(chat_id, 0) < IMAGE_COOLDOWN:
+        log.info("image skipped for chat %s - cooldown (%ds left)",
+                 chat_id, int(IMAGE_COOLDOWN - (now - _LAST_IMAGE.get(chat_id, 0))))
         return False
     # Stamped only after a successful send: it used to be stamped here, so one failed
     # generation blocked every retry for IMAGE_COOLDOWN seconds for no reason.
@@ -5392,6 +5396,8 @@ async def send_generated_image(bot, chat_id: int, prompt: str,
         pass
     data = await generate_image(prompt, style, ratio)
     if not data:
+        log.warning("image generation produced nothing for chat %s (prompt=%r)",
+                    chat_id, prompt[:80])
         return False
     verdict = await _screen_generated_image(data)
     if verdict in ("explicit", "violence"):
@@ -7724,15 +7730,25 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
                 else:
                     log.info("voice tag ignored in chat %s - the person did not ask for audio",
                              chat_id)
+            image_skip = ""          # why an image the person asked for is not coming
             am = _AUTO_IMAGE_RE.search(ans or "")
             if am:
                 ans = _AUTO_IMAGE_RE.sub("", ans or "").strip()
                 if action_allowed(chat_id, "image"):
                     auto_image = am.group(1).strip()
-            elif text and _image_requested(text) and action_allowed(chat_id, "image"):
+                else:
+                    image_skip = "cap"
+            elif text and _image_requested(text):
                 # No [image:] tag, but they asked for a picture in plain words (no command).
-                auto_image = text.strip()[:200]
-                log.info("auto-image from a plain-word request for chat %s", chat_id)
+                if action_allowed(chat_id, "image"):
+                    auto_image = text.strip()[:200]
+                    log.info("auto-image from a plain-word request for chat %s", chat_id)
+                else:
+                    # The old code silently did nothing here: the person asked for a
+                    # picture, got a chatty line and no picture, and was never told why.
+                    image_skip = "cap"
+                    log.info("image wanted but the image budget is used up for chat %s",
+                             chat_id)
 
             rem = _REMEMBER_TAG_RE.search(ans)
             if rem:
@@ -7902,11 +7918,13 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
                 except Exception as e:
                     log.warning("Image send failed (%s): %s", url[:60], e)
 
-            if auto_image and _busy_note:
-                # "Model busy, try again" followed by a finished image reads as broken, and
-                # that is exactly what happened: the text model was rate-limited but the
-                # image came through. The image is the answer, so say nothing.
-                log.info("busy line suppressed for chat %s - the image is the answer", chat_id)
+            if auto_image and len(clean or "") <= 300:
+                # The picture IS the answer. "What a beautiful scene!" on top of the image
+                # is exactly the filler the owner asked to stop - and a rate-limited "model
+                # busy" line followed by a finished image reads as broken. A long reply is
+                # kept, because then the text carries real content and the image is extra.
+                log.info("image turn: dropping %d chars of chatter for chat %s",
+                         len(clean or ""), chat_id)
                 clean = ""
             rp = _quote_reply_parameters(msg, ans)   # quote a part of their message, if any
             _voice_only = bool(want_voice and not VOICE_ALSO_TEXT and client is not None)
@@ -7921,14 +7939,24 @@ async def _answer(u: Update, c: ContextTypes.DEFAULT_TYPE, text: str, media=None
             # request never holds up the reply itself.
             if auto_image:
                 _img_ok = await send_generated_image(c.bot, chat_id, auto_image, lang=lang)
-                if not _img_ok and _busy_note and not clean:
-                    # The suppressed text was the only content and the image failed too, so
-                    # now a short honest line is owed - one sentence, not the old paragraph.
+                if not _img_ok and not clean:
+                    # The text was dropped and the image failed, so the turn would be
+                    # SILENT - which is how "no image, just chatter" was reported. One
+                    # short line, and only when nothing else was sent.
                     await _send_plain(c.bot, chat_id, _msg(
                         lang,
                         en="Couldn't make that image right now. Try again in a minute.",
                         hi="अभी image नहीं बन पाई. थोड़ी देर बाद दोबारा भेजिए.",
                         hinglish="Abhi image nahi ban payi. Thodi der baad dobara bhejo."))
+            elif image_skip == "cap":
+                await _send_plain(c.bot, chat_id, _msg(
+                    lang,
+                    en="I've hit today's image limit for this chat. Ask again tomorrow, "
+                       "or use /image for a single one.",
+                    hi="इस chat की आज की image limit पूरी हो गई है. कल दोबारा कहिए, या "
+                       "एक के लिए /image इस्तेमाल कीजिए.",
+                    hinglish="Is chat ki aaj ki image limit poori ho gayi hai. Kal dobara "
+                             "kaho, ya ek ke liye /image use karo."))
 
             if client is not None and want_voice and not speakable(clean):
                 # The reply was pure scaffolding ("ye raha ... draft") with nothing in it.
