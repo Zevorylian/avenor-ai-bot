@@ -822,7 +822,7 @@ IMAGE_GEN_TIMEOUT = int(os.environ.get("IMAGE_GEN_TIMEOUT", "120") or "120")
 # Bumped with every change to the image pipeline. /imagetest and the owner-visible failure
 # line print it, so "is my fix actually deployed?" is answered by the bot itself instead of
 # by guessing from a chat screenshot.
-IMAGE_PIPELINE_VERSION = "2026-12-08g"
+IMAGE_PIPELINE_VERSION = "2026-12-08h"
 IMAGE_API_LEGACY = "https://image.pollinations.ai"
 IMAGE_API_GEN = (os.environ.get("POLLINATIONS_IMAGE_BASE", "")
                  .strip().rstrip("/") or "https://gen.pollinations.ai")
@@ -921,6 +921,8 @@ _LAST_IMAGE_ERR: dict = {}
 # The exact URL of the last attempt. /imagetest prints it so the owner can open the same
 # URL in a browser and see the provider's own answer - no log reading, no guessing.
 _LAST_IMAGE_URL: dict = {}
+# epoch until which the token route is skipped after it refused the key.
+_IMAGE_TOKEN_BAD_UNTIL: dict = {}
 HTTP_IMG = httpx.AsyncClient(timeout=httpx.Timeout(100, connect=15))
 
 # ---- Owner / admin ----
@@ -5417,11 +5419,24 @@ async def _screen_generated_image(data: bytes) -> str:
         log.info("image review skipped - no Gemini client")
         return "unknown"
     try:
+        # Review a downscaled copy: the classifier only needs to see what the picture is,
+        # and a 512px JPEG uploads and scores faster than a full 1024px one.
+        small = data
+        try:
+            from PIL import Image as _Img
+            im = _Img.open(io.BytesIO(data)).convert("RGB")
+            if max(im.size) > 512:
+                im.thumbnail((512, 512), _Img.LANCZOS)
+                _b = io.BytesIO()
+                im.save(_b, "JPEG", quality=85)
+                small = _b.getvalue()
+        except Exception:  # noqa: BLE001
+            small = data
         resp = await asyncio.wait_for(
             client.aio.models.generate_content(
                 model=SAFETY_MEDIA_MODEL,
                 contents=[types.Content(role="user", parts=[
-                    types.Part.from_bytes(data=data, mime_type="image/jpeg"),
+                    types.Part.from_bytes(data=small, mime_type="image/jpeg"),
                     types.Part.from_text(
                         text='Classify this image. Reply with JSON only, no prose: '
                              '{"verdict":"safe"} or {"verdict":"sexual"} or '
@@ -5505,8 +5520,11 @@ async def generate_image(prompt: str, style: str = "", ratio=None):
     # expired or rate-limited key must never be worse than no key at all - that is a
     # regression this code shipped for one round. The keyless host is always the safety net.
     routes = []
-    if keyed:
+    if keyed and time.time() >= _IMAGE_TOKEN_BAD_UNTIL.get(0, 0.0):
         routes.append(("gen(token)", IMAGE_API_GEN, "/image/", True))
+    elif keyed:
+        log.info("image gen: token route skipped for %ds more (it refused the key)",
+                 int(_IMAGE_TOKEN_BAD_UNTIL.get(0, 0.0) - time.time()))
     routes.append(("legacy(ip)", IMAGE_API_LEGACY, "/prompt/", False))
 
     log.info("image gen [%s] routes=%s size=%dx%d models=%s", build_line(),
@@ -5583,12 +5601,16 @@ async def generate_image(prompt: str, style: str = "", ratio=None):
                     _body = (r.content or b"")[:160].decode("utf-8", "ignore")
                     log.warning("image gen %s %s -> HTTP %s (%s)", route_name, model,
                                 r.status_code, _body)
-                    _err = "HTTP %s: %s" % (r.status_code, _body[:120])
+                    _err = (_err + " | " if _err else "") + \
+                        "%s HTTP %s: %s" % (route_name, r.status_code, _body[:100])
                     if r.status_code in (401, 403):
                         # A rejected token will be rejected for every model too - stop this
                         # route and let the keyless one try.
-                        log.warning("image gen: %s refused the token - falling back", 
+                        log.warning("image gen: %s refused the token - falling back",
                                     route_name)
+                        if use_key:
+                            # Stop paying for a rejected key on every image for 10 min.
+                            _IMAGE_TOKEN_BAD_UNTIL[0] = time.time() + 600
                         _skip_route = True
                         break
                     if not use_key and r.status_code == 402:
@@ -5691,11 +5713,31 @@ async def _finish_generated_image(bot, chat_id: int, prompt: str, style, ratio, 
         return True
     await rate_gate(chat_id)
     caption = f"🎨 {prompt.strip()[:900]}"
+    # Upload timeouts. PTB's defaults are 5s read / 20s write, which a 1-2 MB photo over a
+    # slow link blows through - and a client-side timeout AFTER Telegram accepted the file
+    # is how a delivered image came back as "Couldn't make that image" plus a duplicate.
+    _up = {"read_timeout": 60, "write_timeout": 180, "connect_timeout": 20}
     try:
-        await bot.send_photo(chat_id=chat_id, photo=io.BytesIO(data), caption=caption)
+        await bot.send_photo(chat_id=chat_id, photo=io.BytesIO(data), caption=caption,
+                             **_up)
         _LAST_IMAGE[chat_id] = now
         log.info("image sent to chat %s (%d bytes)", chat_id, len(data))
         return True
+    except TimedOut as e:
+        # The upload was slow, not rejected. One patient retry, no document fallback -
+        # that would post the same picture twice.
+        log.warning("send_photo timed out for chat %s (%s) - one retry", chat_id,
+                    str(e)[:120])
+        try:
+            await bot.send_photo(chat_id=chat_id, photo=io.BytesIO(data), caption=caption,
+                                 read_timeout=120, write_timeout=300, connect_timeout=30)
+            _LAST_IMAGE[chat_id] = now
+            log.info("image sent on retry to chat %s (%d bytes)", chat_id, len(data))
+            return True
+        except Exception as e2:  # noqa: BLE001
+            log.warning("send_photo retry failed for chat %s: %s", chat_id, str(e2)[:140])
+            refund_action(chat_id, "image")
+            return False
     except Exception as e:  # noqa: BLE001
         # Telegram's photo path rejects some files (dimensions, decode, a group that only
         # allows documents). Falling back to a document still delivers the picture instead
@@ -5704,7 +5746,7 @@ async def _finish_generated_image(bot, chat_id: int, prompt: str, style, ratio, 
                     chat_id, str(e)[:140])
     try:
         await bot.send_document(chat_id=chat_id, document=io.BytesIO(data),
-                                filename="avenor.jpg", caption=caption)
+                                filename="avenor.jpg", caption=caption, **_up)
         _LAST_IMAGE[chat_id] = now
         log.info("image sent as a document to chat %s (%d bytes)", chat_id, len(data))
         return True
