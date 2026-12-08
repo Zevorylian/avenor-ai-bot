@@ -812,6 +812,18 @@ IMAGE_STYLE = os.environ.get("IMAGE_STYLE", "false").strip().lower() in ("1", "t
 IMAGE_COOLDOWN = int(os.environ.get("IMAGE_COOLDOWN", "45") or "45")
 # Hard ceiling for one generation attempt across all models, so a turn can never hang.
 IMAGE_GEN_TIMEOUT = int(os.environ.get("IMAGE_GEN_TIMEOUT", "100") or "100")
+# Two hosts, two different products (pollinations/pollinations#11603, maintainer answer):
+#   * image.pollinations.ai - keyless, but throttled PER IP (1 image / 45s) and it does NOT
+#     read an Authorization header at all. On a cloud host the egress IP is shared, so the
+#     slot is often already taken by another tenant and the request answers 402 every time.
+#   * gen.pollinations.ai  - token based, no IP tie-in, no 768px cap.
+# That is why a keyed deployment must use the second one, and why the keyless route needs
+# its documented limits (768x768, one model) instead of our 1024 + three models.
+IMAGE_API_LEGACY = "https://image.pollinations.ai"
+IMAGE_API_GEN = (os.environ.get("POLLINATIONS_IMAGE_BASE", "")
+                 .strip().rstrip("/") or "https://gen.pollinations.ai")
+# Documented ceiling of the keyless route.
+IMAGE_FREE_MAX_SIDE = int(os.environ.get("IMAGE_FREE_MAX_SIDE", "768") or "768")
 IMAGE_REFERRER = os.environ.get("IMAGE_REFERRER", "avenor-ai").strip() or "avenor-ai"
 # Pollinations stamps its own lockup into the bottom-right corner of every free image and
 # IGNORES nologo=true there (pollinations/pollinations PR #13036, merged 2026-08-04), so the
@@ -834,6 +846,17 @@ def _image_brand_status() -> dict:
         return {"enabled": False, "requested": IMAGE_WATERMARK, "pillow": None, "mark": "",
                 "reason": "watermark.py is missing from the deployment"}
     return _WM.status(IMAGE_WATERMARK_FILE, IMAGE_WATERMARK)
+
+
+def _image_route_line() -> str:
+    """Which image host this process uses, and why the last one failed."""
+    route = ("gen.pollinations.ai (token)" if POLLINATIONS_API_KEY
+             else f"image.pollinations.ai (keyless, {IMAGE_FREE_MAX_SIDE}px, 1/45s per IP)")
+    err = _LAST_IMAGE_ERR.get(0)
+    if not err:
+        return route
+    ago = max(0, int(time.time()) - int(err.get("at", 0)))
+    return f"{route} | last failure {ago}s ago: {err.get('reason', '')[:90]}"
 
 
 def _image_brand_line() -> str:
@@ -868,6 +891,9 @@ POLLINATIONS_TEXT_MODEL = os.environ.get("POLLINATIONS_TEXT_MODEL", "openai").st
 POLLINATIONS_TEXT_ENABLED = (os.environ.get("POLLINATIONS_TEXT_ENABLED", "false")
                              .strip().lower() in ("1", "true", "yes", "on"))
 _LAST_IMAGE: dict = {}       # chat_id -> epoch of the last image (cooldown)
+# chat_id -> {"status": int|str, "body": str, "route": str} for the last failed generation.
+# /diag prints it, so "image nahi aayi" always has a stated reason.
+_LAST_IMAGE_ERR: dict = {}
 HTTP_IMG = httpx.AsyncClient(timeout=httpx.Timeout(100, connect=15))
 
 # ---- Owner / admin ----
@@ -5399,24 +5425,36 @@ async def generate_image(prompt: str, style: str = "", ratio=None):
     elif IMAGE_STYLE and _IMG_STYLE_BOOSTERS.lower() not in clean.lower():
         clean = f"{clean}, {_IMG_STYLE_BOOSTERS}"
     enc = urllib.parse.quote(clean[:500], safe="")
-    headers = {"Authorization": f"Bearer {POLLINATIONS_API_KEY}"} if POLLINATIONS_API_KEY else {}
+    keyed = bool(POLLINATIONS_API_KEY)
+    headers = {"Authorization": f"Bearer {POLLINATIONS_API_KEY}"} if keyed else {}
     # Scale the ratio so the LONGER side is IMAGE_SIZE (otherwise both sides clamp to 2048
     # and a 'wide' request comes back square).
     rw, rh = ratio if ratio else (1, 1)
     scale = IMAGE_SIZE / max(rw, rh)
     width = max(256, min(2048, int(rw * scale)))
     height = max(256, min(2048, int(rh * scale)))
+    if not keyed:
+        # The keyless route is documented as 768x768 max with a single model. Asking for
+        # 1024 and walking three model names was three guaranteed failures per turn.
+        width, height = min(width, IMAGE_FREE_MAX_SIDE), min(height, IMAGE_FREE_MAX_SIDE)
+    models = list(IMAGE_MODELS) if keyed else [""]
+    log.info("image gen route=%s size=%dx%d models=%s",
+             "gen(token)" if keyed else "legacy(ip)", width, height, models or ["default"])
     deadline = time.monotonic() + IMAGE_GEN_TIMEOUT
-    for model in IMAGE_MODELS:
-        params = {"model": model, "width": width, "height": height,
+    _err = ""
+    for model in models:
+        params = {"width": width, "height": height,
                   "seed": random.randint(1, 2_147_483_647), "private": "true",
                   "referrer": IMAGE_REFERRER}
-        if POLLINATIONS_API_KEY:
-            params["nologo"] = "true"        # ignored by the legacy endpoint now; kept
-                                             # for older deployments (see watermark.py)
+        if model:
+            params["model"] = model
         if IMAGE_SAFE:
             params["safe"] = "true"          # strict NSFW filter (family bot)
-        url = f"https://image.pollinations.ai/prompt/{enc}?" + urllib.parse.urlencode(params)
+        if keyed:
+            params["nologo"] = "true"
+            url = f"{IMAGE_API_GEN}/image/{enc}?" + urllib.parse.urlencode(params)
+        else:
+            url = f"{IMAGE_API_LEGACY}/prompt/{enc}?" + urllib.parse.urlencode(params)
         for attempt in range(2):
             if time.monotonic() > deadline:
                 log.warning("image gen: %.0fs budget used up, giving up", IMAGE_GEN_TIMEOUT)
@@ -5454,12 +5492,27 @@ async def generate_image(prompt: str, style: str = "", ratio=None):
                 if r.status_code >= 500:
                     await asyncio.sleep(2.0 * (attempt + 1))
                     continue
-                log.warning("image gen %s -> HTTP %s", model, r.status_code)
+                _body = (r.content or b"")[:160].decode("utf-8", "ignore")
+                log.warning("image gen %s -> HTTP %s (%s)", model, r.status_code, _body)
+                _err = "HTTP %s: %s" % (r.status_code, _body[:120])
+                if not keyed and r.status_code in (401, 402, 403):
+                    log.warning("image gen: the keyless route is throttled per IP and this "
+                                "host shares its IP - set POLLINATIONS_API_KEY (free at "
+                                "enter.pollinations.ai) to use the token route")
                 break
             except Exception as e:  # noqa: BLE001
                 log.warning("image gen failed (%s): %s", model, str(e)[:120])
                 await asyncio.sleep(2.0 * (attempt + 1))
+    # Keep the SPECIFIC reason (an HTTP status and the body) when there is one - the
+    # generic line is only for "every model answered with nothing".
+    _note_image_error(_err or "no image after every model",
+                      "gen(token)" if keyed else "legacy(ip)")
     return None
+
+
+def _note_image_error(reason: str, route: str = "") -> None:
+    """Keep the last image failure where /diag and the log can both see it."""
+    _LAST_IMAGE_ERR[0] = {"reason": reason, "route": route, "at": int(time.time())}
 
 
 async def send_generated_image(bot, chat_id: int, prompt: str,
@@ -13561,6 +13614,7 @@ async def cmd_diag(u: Update, c: ContextTypes.DEFAULT_TYPE) -> None:
              + ("ON (opt-in)" if POLLINATIONS_TEXT_ENABLED else "off (opt-in only)"),
              f"🖼 Vision: {'on' if client is not None else 'off (no Gemini key)'}",
              "🏷 Image badge: " + _image_brand_line(),
+             "🖼 Image route: " + _image_route_line(),
              "🚦 Image review: " + (
                  f"on ({SAFETY_MEDIA_MODEL})" if (IMAGE_SAFETY_REVIEW and client is not None)
                  else "off - no Gemini client" if not IMAGE_SAFETY_REVIEW
