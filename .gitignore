@@ -30,6 +30,11 @@ avenor_lessons.jsonl
 *.json.tmp
 members.json
 *.corrupt
+# Email / Instagram channel state: answered Message-IDs, sender addresses and reply
+# counts, plus the Instagram session file (cookies + device ids - treat it as a secret).
+avenor_mail_state.json
+avenor_ig_state.json
+avenor_ig_session.json
 
 # Media / generated artefacts
 *.log

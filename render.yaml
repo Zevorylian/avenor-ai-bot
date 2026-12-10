@@ -66,3 +66,40 @@ services:
         value: "14400"
       - key: CHANNEL_NUDGE_TTL
         value: "600"
+      # --- email channel (optional). MAIL_ENABLED with no SMTP_HOST below reports
+      # "off" everywhere instead of failing: /mail, /diag and the boot log say why. ---
+      - key: MAIL_ENABLED
+        value: "true"
+      - key: MAIL_RECEIVE
+        value: "true"
+      # Auto-answer is a separate switch: set it to "false" to read mail and only
+      # notify the owner.
+      - key: MAIL_AUTOREPLY
+        value: "true"
+      - key: SMTP_HOST
+        sync: false
+      - key: SMTP_PORT
+        value: "587"
+      - key: SMTP_TLS
+        value: starttls
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASS
+        sync: false
+      - key: IMAP_HOST
+        sync: false
+      - key: IMAP_PORT
+        value: "993"
+      - key: IMAP_USER
+        sync: false
+      - key: IMAP_PASS
+        sync: false
+      # --- Instagram Direct (optional, unofficial private API - read ig_dm.py) ---
+      - key: IG_ENABLED
+        value: "false"
+      - key: IG_AUTOREPLY
+        value: "true"
+      - key: IG_USERNAME
+        sync: false
+      - key: IG_PASSWORD
+        sync: false

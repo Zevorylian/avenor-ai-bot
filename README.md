@@ -147,6 +147,16 @@ one step. With `SUPABASE_DB_URL` (or `DATABASE_URL`) set, the same store is mirr
 own behaviour; `/improve` turns them into one surgical code change, which the owner approves with a
 button before anything is written. See [Self-improvement](#self-improvement).
 
+**Has its own email address, and answers Instagram DMs.** Two optional channels, both off
+until you switch them on. `mailer.py` sends over SMTP and reads a mailbox over IMAP: mail to
+`support@`, `security@` or `hello@` is parsed (quoted history stripped, attachments never
+opened), answered by the model, and marked so it is never answered twice — with the owner
+told about anything the bot did not answer, and a security report always going to a person.
+`ig_dm.py` does the same for Instagram Direct. Every loop a mail bot can fall into is closed:
+`Auto-Submitted`, `Precedence`, `List-Id`, `no-reply` senders and our own addresses are
+refused, our replies carry `Auto-Submitted: auto-replied`, and there are per-sender, global,
+hourly and per-thread caps. `/mail` and `/ig` show the state; both are owner-only.
+
 **Stays safe in groups.** Spam scoring with strikes → warn → mute → ban, a malicious-file and link
 scan, and an SSRF guard on every outbound fetch.
 
@@ -232,6 +242,10 @@ Optional, only if you use that feature:
 | `YOUTUBE_API_KEY` | YouTube **comments** (metadata already works without a key) |
 | `POLLINATIONS_TEXT_ENABLED` | Last-resort text provider. **Off by default**: it sends user text to a third party |
 | `CHANNEL_POST_CLUB` | Also copy a Lab→Feed notice into the Club group |
+| `MAIL_ENABLED` + `SMTP_HOST`/`SMTP_USER`/`SMTP_PASS` | The bot can send email (From `no-reply@`, Reply-To `support@`) |
+| `MAIL_RECEIVE` + `IMAP_HOST`/`IMAP_USER`/`IMAP_PASS` | The bot reads a mailbox and answers it |
+| `MAIL_AUTOREPLY` | Answer automatically instead of only telling the owner (**off** by default) |
+| `IG_ENABLED` + `IG_USERNAME`/`IG_PASSWORD` | Instagram Direct. **Unofficial private API** — read [`ig_dm.py`](ig_dm.py) first |
 
 Everything else — model chain, effort budgets, spam thresholds, memory limits, Discord behaviour —
 has a working default in the code. Setting a variable is how you *change* a default, never how you make
@@ -272,7 +286,7 @@ or plain language.
 
 **Owner** — the thirteen above, plus `/owner`, which is one panel of buttons for: `/diag` `/doctor`
 `/db` `/safety` `/brain` `/improve` `/proactive` `/channels` `/welcome` `/stats` `/setup` `/nudge`
-`/imagetest` `/voicecreate` `/voicelist` `/voicefind`
+`/imagetest` `/voicecreate` `/voicelist` `/voicefind` `/mail` `/ig`
 
 `/doctor` is the one to run first when something feels broken: one line per subsystem (Telegram,
 Gemini, Groq, Discord, intents, voice, database, self-improvement, repo, ffmpeg, yt-dlp, memory), each
@@ -629,6 +643,9 @@ avenor-ai-bot/
 ├── packs.py                  The prompt body: CORE + the packs a message needs (pure)
 ├── channels.py               Channel routing: Lab / Feed / Club (pure)
 ├── memory.py                 The JSON store + the optional Postgres mirror + the /db check
+├── mailer.py                 Email channel: SMTP send + IMAP read, loop and cap guards
+├── ig_dm.py                  Instagram Direct: username+password login, one reply per DM
+├── tests/                    stdlib unittest: mail parsing, loop guards, caps, SMTP wire
 ├── watermark.py              Avenor's badge over the Pollinations lockup
 ├── assets/
 │   ├── avenor-hero.png       README hero
@@ -647,7 +664,7 @@ avenor-ai-bot/
 
 | Fact | Number |
 |---|---|
-| `bot.py` | 17,135 lines, 826 KB, 571 functions |
+| `bot.py` | 17,469 lines, 843 KB, 580 functions |
 | AST parse (once, then cached as `.pyc`) | ~0.6 s on a 2-vCPU Linux container |
 | Third-party imports (`google.genai`, `telegram`, `aiohttp`) | the dominant part of a cold start |
 

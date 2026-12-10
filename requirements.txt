@@ -43,3 +43,10 @@ psycopg[binary]>=3.1,<4
 # the bot imports it optionally, so removing this line only means those links fall back to
 # oEmbed / Open Graph - nothing else breaks.
 yt-dlp>=2026.11.23
+# Instagram Direct (ig_dm.py): username + password login. UNOFFICIAL private API, MIT
+# licensed, 3.2.26 released 4 Dec 2026, needs Python 3.11+ and Pillow 13+ (both true here).
+# It is a real dependency and not a commented one because the channel is useless without
+# it, but the import in ig_dm.py is guarded: removing this line only makes /ig report
+# "instagrapi is not installed" - nothing else breaks, and no other feature is affected.
+# Installed versions of curl_cffi, pycryptodomex, pydantic and PySocks come with it.
+instagrapi>=3.2.26,<4

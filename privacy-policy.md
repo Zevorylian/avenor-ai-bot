@@ -3,8 +3,8 @@
 **Where it runs:** [@AvenorAIBot](https://t.me/AvenorAIBot) on Telegram, and on Discord where the
 operator has connected it. Avenor may be connected to other messaging platforms later; this policy
 covers all of them.
-**Operator:** Deepak Danodia, Rajasthan, India · **Contact:** contact.officialdeepak@gmail.com
-**Version 2.0 — effective 29 November 2026.** Replaces the version of 23 November 2026.
+**Operator:** Deepak Danodia, Rajasthan, India · **Contact:** hello@avenor.is-cool.dev
+**Version 2.1 — effective 10 December 2026.** Replaces the version of 29 November 2026.
 
 ---
 
@@ -88,6 +88,23 @@ actually changed, at most once every five minutes, and the copy is capped at abo
 delete queue and the oldest notes are dropped first, and if it still does not fit, nothing is written
 and the operator is warned rather than your records being thinned. Leaving `SUPABASE_DB_URL` empty
 means no backup copy at all.
+
+**The email and Instagram channels (optional, off unless the operator turns them on).** Avenor
+can have its own mailboxes — `support@avenor.is-cool.dev`, `security@avenor.is-cool.dev`,
+`hello@avenor.is-cool.dev` — and can read Instagram Direct messages sent to the operator's own
+account. If you write to one of those addresses, or DM that account, this is what happens:
+
+- The message is fetched, its quoted history stripped, and its text (up to 6,000 characters) sent
+  to the AI provider to draft a reply. Attachments are never opened, never stored and never
+  forwarded.
+- One small state file records **which message IDs were answered**, the **sender address**, and a
+  **reply count per sender** — so the same mail is not answered twice and one sender cannot be
+  answered in a loop. It is deleted after 30 days.
+- Your mail is **not** added to the Telegram/Discord memory store, is not linked to any chat
+  account, and `/forget` does not reach it — ask the mailbox instead and it is deleted by hand.
+- A message at the **security** mailbox is never answered by a model: a person reads it.
+- The Instagram login uses the operator's own username and password. Instagram (Meta) sees that
+  traffic as it would from the app, and the session file on the server holds the login cookies.
 
 **Files are never stored.** Not in the JSON file, not in the backup. What you send is processed in
 memory to answer you and then dropped; a file the bot builds lives in memory until it is sent. What
@@ -181,6 +198,8 @@ sent to an AI provider.
 | **Groq** | Message text, audio | Fallback chat model, speech-to-text (Whisper) |
 | **Pollinations** | Text prompt | Image generation; keyless text fallback only if the operator sets `POLLINATIONS_TEXT_ENABLED=true` |
 | **Hosting provider** (e.g. Render) | Server logs, the JSON store on its disk | Running the service |
+| **Email host** (the mail provider for `avenor.is-cool.dev`) | Mail sent to and from the mailboxes | Delivering and storing the mail |
+| **Instagram (Meta)** | Direct messages to the operator's account | Reading and answering DMs, when that channel is on |
 
 Your numeric account ID is stripped from the context before anything is sent to Groq or
 Pollinations. Web lookups send your question text, never your account details, to public sources:
@@ -250,7 +269,7 @@ You have them all, whichever law you are covered by. This table is the mapping.
 2. `/forget` deletes all of it in one step, including the safety-log lines that name you.
 3. `/privacy` changes the two switches.
 4. `/reminders` and `/delremind` manage reminders.
-5. Email **contact.officialdeepak@gmail.com** for anything else — a copy, a correction, a
+5. Email **support@avenor.is-cool.dev** for anything else — a copy, a correction, a
    restriction, an objection, or a question about this policy.
 
 **How fast.** We acknowledge within 7 days, answer within 30 days, and never take longer than 90
@@ -292,6 +311,10 @@ real exposure is the host itself: access is limited to the operator and whoever 
 provider's staff can reach. No system is perfectly secure, so please do not send anything you
 would not want processed by an AI provider.
 
+**Reporting a vulnerability.** Write to **security@avenor.is-cool.dev**. That mailbox is read by
+a person, not answered by the bot. Please do not test against other people's accounts or data
+while you wait.
+
 **If something goes wrong.** If a breach affects you, we will tell you without undue delay, within
 72 hours of becoming aware where the GDPR applies, and we will intimate the Data Protection Board
 of India and affected users as the DPDP Act requires. We will say what happened, what data was
@@ -320,6 +343,7 @@ messaging the bot and use `/forget`.
 |---|---|---|
 | 1.0 | 23 Nov 2026 | First published policy |
 | 2.0 | 29 Nov 2026 | Groups and third-party messages, the safety log, Discord and other platforms, India DPDP, free-tier provider disclosure, transfers, rights table, breach and shutdown commitments, children under DPDP, no-advertising commitment |
+| 2.1 | 10 Dec 2026 | Contact addresses moved to `avenor.is-cool.dev` (hello / support / security); the optional email and Instagram channels, what they store and for how long, the mail host and Meta added to the provider table, how to report a vulnerability |
 
 The current version always lives in the repository at `privacy-policy.md`, and `/privacy` shows the
 switches and this text inside the bot, so the setting is never buried in a document nobody opens.
@@ -341,9 +365,12 @@ list:
 
 ## 17. Contact
 
-**contact.officialdeepak@gmail.com**
+**hello@avenor.is-cool.dev** — general questions and anything about this policy.
+**support@avenor.is-cool.dev** — a data request (a copy, a correction, a deletion), a problem
+with the bot, or an appeal against a moderation decision.
+**security@avenor.is-cool.dev** — a vulnerability report. Read by a person.
 
-One person reads this inbox. Write in English or Hindi, whichever you prefer.
+One person reads these inboxes. Write in English or Hindi, whichever you prefer.
 
 ---
 

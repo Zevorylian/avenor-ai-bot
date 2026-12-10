@@ -3,8 +3,8 @@
 **Where it runs:** [@AvenorAIBot](https://t.me/AvenorAIBot) on Telegram, and on Discord where the
 operator has connected it. Avenor may be connected to other messaging platforms later; these terms
 cover all of them.
-**Operator:** Deepak Danodia, Rajasthan, India · **Contact:** contact.officialdeepak@gmail.com
-**Version 1.0 — effective 29 November 2026**
+**Operator:** Deepak Danodia, Rajasthan, India · **Contact:** hello@avenor.is-cool.dev
+**Version 1.1 — effective 10 December 2026**
 
 ---
 
@@ -65,6 +65,12 @@ fake quotes, fake identity documents, fake reviews at scale.
 platform's terms, no bulk messaging, no scraping member lists, no automating your own account
 through the bot, no evading a ban by returning on another account.
 
+**The email and Instagram channels.** Where the operator has connected them, the bot has its own
+mailboxes (`hello@`, `support@`, `security@`) and an Instagram account. Writing to a mailbox or
+sending a Direct message is fine; using either for bulk mail, unsolicited advertising, scraping
+replies, or to deliver anything section 4 forbids is not. An automatic reply is a machine
+writing to you — it is not a person, and it is not a commitment.
+
 **Against the service.** No attempts to extract the system prompt, keys or other users' data; no
 probing for injection holes; no flooding, no deliberate resource exhaustion, no running a competing
 service on top of this one, no reselling access, no using it as free infrastructure for your own
@@ -115,8 +121,8 @@ a group; the operator does not control where it is used.
 Where the bot moderates, it works on a strike system: spam scoring, then a warning, then a mute, then
 a ban. It also scans shared files and links for malware and look-alike domains before anyone is
 answered. Moderation decisions are made by the bot, not a person, and a false positive is possible.
-If you think one hit you unfairly, ask the group's admins, or email the operator with the group name
-and the approximate time. Bans applied inside a group are the group's to lift.
+If you think one hit you unfairly, ask the group's admins, or email **support@avenor.is-cool.dev**
+with the group name and the approximate time. Bans applied inside a group are the group's to lift.
 
 ## 8. Self-improvement
 
@@ -190,8 +196,8 @@ does not take away a consumer-protection route available where you live. Data-pr
 follow section 10 of the Privacy Policy — grievance first, then the Data Protection Board of India,
 or your local supervisory authority in the EU/UK.
 
-Before any formal step, email the operator. Most disagreements are a misunderstanding about what a
-free bot can do.
+Before any formal step, email **hello@avenor.is-cool.dev**. Most disagreements are a
+misunderstanding about what a free bot can do.
 
 ## 13. Whole agreement
 
@@ -201,11 +207,13 @@ operator may assign these terms if the bot changes hands; you may not.
 
 ## 14. Contact
 
-**contact.officialdeepak@gmail.com** — English or Hindi.
+**hello@avenor.is-cool.dev** — English or Hindi. Data requests and moderation appeals:
+**support@avenor.is-cool.dev**. Security reports: **security@avenor.is-cool.dev**.
 
 | Version | Date | Change |
 |---|---|---|
 | 1.0 | 29 Nov 2026 | First published terms |
+| 1.1 | 10 Dec 2026 | Contact addresses moved to `avenor.is-cool.dev`; the optional email and Instagram channels added to the rules |
 
 ---
 
