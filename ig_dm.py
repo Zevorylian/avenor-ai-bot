@@ -88,9 +88,11 @@ _OWN_ID = 0
 
 # ============================ readiness ============================
 def library_available() -> bool:
+    """Is instagrapi installed? Checked without importing it: importing the package pulls
+    curl_cffi and pydantic into the process, and this answer is needed on every boot."""
     try:
-        import instagrapi  # noqa: F401
-        return True
+        import importlib.util
+        return importlib.util.find_spec("instagrapi") is not None
     except Exception:  # noqa: BLE001
         return False
 

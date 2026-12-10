@@ -206,7 +206,6 @@ def _load_state() -> dict:
 
 
 def _save_state() -> None:
-    global _STATE
     with _LOCK:
         st = _load_state()
         now = int(time.time())

@@ -12,7 +12,6 @@ Run: python3 -m unittest discover -s tests -t .
 """
 
 import asyncio
-import base64
 import os
 import socket
 import sys
