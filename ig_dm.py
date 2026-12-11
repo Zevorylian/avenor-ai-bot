@@ -98,6 +98,10 @@ def library_available() -> bool:
 
 
 def ready() -> bool:
+    """Configured AND usable. A failed login is not "ready": the process will never retry it,
+    so every caller and /ig must see off + the reason instead of a channel that looks fine."""
+    if _LOGIN_ERROR:
+        return False
     return bool(ENABLED and USERNAME and PASSWORD and library_available())
 
 

@@ -95,8 +95,11 @@ services:
       - key: IMAP_PASS
         sync: false
       # --- Instagram Direct (optional, unofficial private API - read ig_dm.py) ---
+      # ON, as asked. With IG_USERNAME/IG_PASSWORD empty or wrong the bot makes ONE login
+      # attempt per process, logs the reason and then stays quiet - it does not retry, because
+      # a retry loop is what turns a challenge into a disabled account. /ig shows the state.
       - key: IG_ENABLED
-        value: "false"
+        value: "true"
       - key: IG_AUTOREPLY
         value: "true"
       - key: IG_USERNAME

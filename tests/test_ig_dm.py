@@ -166,6 +166,20 @@ class StatusTests(unittest.TestCase):
         if ig_dm.PASSWORD:
             self.assertNotIn(ig_dm.PASSWORD, blob)
 
+    def test_a_failed_login_is_not_ready(self):
+        old = (ig_dm._LOGIN_ERROR, ig_dm.ENABLED, ig_dm.USERNAME, ig_dm.PASSWORD,
+               ig_dm.library_available)
+        try:
+            ig_dm.ENABLED, ig_dm.USERNAME, ig_dm.PASSWORD = True, "avenor.ai", "pw"
+            ig_dm.library_available = lambda: True
+            ig_dm._LOGIN_ERROR = "ChallengeRequired: challenge_required"
+            # configured, but this process already spent its one login attempt
+            self.assertFalse(ig_dm.ready())
+            self.assertIn("login failed", ig_dm.status()["why_off"])
+        finally:
+            (ig_dm._LOGIN_ERROR, ig_dm.ENABLED, ig_dm.USERNAME, ig_dm.PASSWORD,
+             ig_dm.library_available) = old
+
     def test_library_probe_never_raises(self):
         self.assertIsInstance(ig_dm.library_available(), bool)
 
